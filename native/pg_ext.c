@@ -1,0 +1,409 @@
+/* aura-pg native part (aura_ext ABI 1): binary DataRow batch decode.
+ *
+ * Exports (owner prefix "aura-pg"):
+ *   decode_rows (Bytes Int Bytes Any) -> Vector
+ *     (decode_rows buf off oids null) decodes the run of complete DataRow
+ *     ('D') messages in buf starting at byte off, every column in binary
+ *     format. oids is the column type OIDs packed as big-endian u32s; null
+ *     is the value stored for SQL NULL (the Aura symbol 'null). Returns
+ *     #(rows next-off): rows is a list of rows, each a list of column
+ *     values, oldest first; next-off is the offset of the first message
+ *     that is not a complete DataRow (an incomplete one, or another type).
+ *   supported   (Int) -> Int   1 when decode_rows handles the type OID
+ *
+ * Values are the same as aura-pg/decode's pg-decode-binary: bool → #t/#f;
+ * int2/int4/oid → integer; int8 → integer within ±2^61, float beyond;
+ * float4/float8 → float; text/varchar/name/bpchar/json → string; jsonb →
+ * string without the version byte; bytea → bytes; date → "YYYY-MM-DD";
+ * timestamp → "YYYY-MM-DD HH:MM:SS[.ffffff]" (trailing zeros trimmed);
+ * timestamptz → the same + "+00"; uuid → canonical text; one-dimensional
+ * int4[]/int8[]/float4[]/float8[] → vector. A malformed row or an
+ * unsupported OID returns an error value; the caller falls back to Aura.
+ *
+ *   cc -std=c11 -O2 -shared -fPIC -I <aura>/include -I <aura>/lib pg_ext.c -o libaura_pg_ext.so
+ */
+#include "aura_ext.h"
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+const uint32_t aura_ext_abi = AURA_EXT_ABI;
+const uint32_t aura_ext_value_abi = AURA_VALUE_ABI;
+static const aura_host_api* g_host;
+
+enum { MAX_COLS = 1600 }; /* PostgreSQL's column limit */
+
+static uint32_t rd_u32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static int32_t rd_s32(const uint8_t* p) { return (int32_t)rd_u32(p); }
+static int16_t rd_s16(const uint8_t* p) { return (int16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]); }
+static int64_t rd_s64(const uint8_t* p) { return (int64_t)(((uint64_t)rd_u32(p) << 32) | (uint64_t)rd_u32(p + 4)); }
+static float rd_f32(const uint8_t* p) {
+    uint32_t w = rd_u32(p);
+    float f;
+    memcpy(&f, &w, sizeof f);
+    return f;
+}
+static double rd_f64(const uint8_t* p) {
+    uint64_t w = ((uint64_t)rd_u32(p) << 32) | (uint64_t)rd_u32(p + 4);
+    double d;
+    memcpy(&d, &w, sizeof d);
+    return d;
+}
+
+/* pg-decode-binary's s64: exact while the high word is in ±2^29. */
+static aura_v int8_value(int64_t v) {
+    const int64_t lim = (int64_t)1 << 61;
+    if (v >= -lim && v < lim)
+        return g_host->make_int(v);
+    return g_host->make_float((double)v);
+}
+
+static int is_supported(uint32_t oid) {
+    switch (oid) {
+    case 16: case 17: case 19: case 20: case 21: case 23: case 25: case 26: case 114:
+    case 700: case 701: case 1007: case 1016: case 1021: case 1022: case 1042: case 1043:
+    case 1082: case 1114: case 1184: case 2950: case 3802:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* days since 1970-01-01 → y m d (Howard Hinnant's civil_from_days). */
+static void civil(int64_t days, int64_t* y, int* m, int* d) {
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = era * 400 + yoe + (*m <= 2 ? 1 : 0);
+}
+
+static int date_text(char* out, size_t cap, int64_t days_since_2000) {
+    int64_t y;
+    int m, d;
+    civil(days_since_2000 + 10957, &y, &m, &d);
+    if (y < 0 || y > 9999 || cap < 11) /* rare: keep printf's exact form */
+        return snprintf(out, cap, "%04lld-%02d-%02d", (long long)y, m, d);
+    /* hot path (one per date / timestamp column value): snprintf was ~1/5
+     * of the whole decode */
+    out[0] = (char)('0' + y / 1000);
+    out[1] = (char)('0' + y / 100 % 10);
+    out[2] = (char)('0' + y / 10 % 10);
+    out[3] = (char)('0' + y % 10);
+    out[4] = '-';
+    out[5] = (char)('0' + m / 10);
+    out[6] = (char)('0' + m % 10);
+    out[7] = '-';
+    out[8] = (char)('0' + d / 10);
+    out[9] = (char)('0' + d % 10);
+    out[10] = 0;
+    return 10;
+}
+
+static void two(char* o, int v) {
+    o[0] = (char)('0' + v / 10);
+    o[1] = (char)('0' + v % 10);
+}
+
+static int timestamp_text(char* out, size_t cap, int64_t us) {
+    const int64_t day_us = 86400000000LL;
+    int64_t days = us / day_us;
+    int64_t rest, secs, frac;
+    int n;
+    if (us % day_us < 0)
+        days -= 1;
+    rest = us - days * day_us;
+    secs = rest / 1000000;
+    frac = rest % 1000000;
+    n = date_text(out, cap, days);
+    if (n < 0 || (size_t)n >= cap)
+        return -1;
+    if ((size_t)n + 17 > cap)
+        return -1;
+    out[n] = ' ';
+    two(out + n + 1, (int)(secs / 3600));
+    out[n + 3] = ':';
+    two(out + n + 4, (int)(secs % 3600 / 60));
+    out[n + 6] = ':';
+    two(out + n + 7, (int)(secs % 60));
+    n += 9;
+    if (frac != 0) {
+        int k = 6, j;
+        char f[6];
+        for (j = 5; j >= 0; --j) {
+            f[j] = (char)('0' + frac % 10);
+            frac /= 10;
+        }
+        while (k > 1 && f[k - 1] == '0')
+            --k;
+        out[n++] = '.';
+        for (j = 0; j < k; ++j)
+            out[n++] = f[j];
+    }
+    out[n] = 0;
+    return n;
+}
+
+static aura_v string_value(const uint8_t* p, size_t len) { return g_host->make_string((const char*)p, len); }
+
+typedef struct decoder {
+    aura_v null;
+    const char* err;
+} decoder;
+
+static aura_v array_value(decoder* dc, const uint8_t* p, int32_t len, uint32_t oid) {
+    int32_t ndim, n, k;
+    size_t off = 20;
+    aura_v* items;
+    aura_v result;
+    if (len < 12)
+        return dc->err = "pg: bad binary array", 0;
+    ndim = rd_s32(p);
+    if (ndim == 0)
+        return g_host->make_vector(0, 0);
+    if (ndim > 1)
+        return dc->err = "pg: binary decode supports one-dimensional arrays only", 0;
+    if (len < 20)
+        return dc->err = "pg: bad binary array", 0;
+    n = rd_s32(p + 12);
+    if (n < 0 || n > len)
+        return dc->err = "pg: bad binary array", 0;
+    items = malloc(sizeof *items * (size_t)(n > 0 ? n : 1));
+    if (!items)
+        return dc->err = "pg: out of memory", 0;
+    for (k = 0; k < n; ++k) {
+        int32_t el;
+        if (off + 4 > (size_t)len)
+            break;
+        el = rd_s32(p + off);
+        off += 4;
+        if (el < 0) {
+            items[k] = dc->null;
+            continue;
+        }
+        if (off + (size_t)el > (size_t)len)
+            break;
+        switch (oid) {
+        case 1007: items[k] = el == 4 ? g_host->make_int(rd_s32(p + off)) : 0; break;
+        case 1016: items[k] = el == 8 ? int8_value(rd_s64(p + off)) : 0; break;
+        case 1021: items[k] = el == 4 ? g_host->make_float((double)rd_f32(p + off)) : 0; break;
+        default: items[k] = el == 8 ? g_host->make_float(rd_f64(p + off)) : 0; break;
+        }
+        if (items[k] == 0 && el != 0) {
+            k = -1;
+            break;
+        }
+        off += (size_t)el;
+    }
+    if (k != n) {
+        free(items);
+        return dc->err = "pg: bad binary array", 0;
+    }
+    result = g_host->make_vector(items, (size_t)n);
+    free(items);
+    return result;
+}
+
+static aura_v column_value(decoder* dc, uint32_t oid, const uint8_t* p, int32_t len) {
+    char text[64];
+    int n;
+    switch (oid) {
+    case 16:
+        if (len != 1) break;
+        return p[0] != 0 ? (aura_v)AURA_V_TRUE : (aura_v)AURA_V_FALSE;
+    case 21:
+        if (len != 2) break;
+        return g_host->make_int(rd_s16(p));
+    case 23:
+        if (len != 4) break;
+        return g_host->make_int(rd_s32(p));
+    case 26:
+        if (len != 4) break;
+        return g_host->make_int((int64_t)rd_u32(p));
+    case 20:
+        if (len != 8) break;
+        return int8_value(rd_s64(p));
+    case 700:
+        if (len != 4) break;
+        return g_host->make_float((double)rd_f32(p));
+    case 701:
+        if (len != 8) break;
+        return g_host->make_float(rd_f64(p));
+    case 25: case 1043: case 19: case 1042: case 114:
+        return string_value(p, (size_t)len);
+    case 3802:
+        if (len < 1) break;
+        return string_value(p + 1, (size_t)len - 1);
+    case 17:
+        return g_host->make_bytes(p, (size_t)len);
+    case 1082:
+        if (len != 4) break;
+        n = date_text(text, sizeof text, rd_s32(p));
+        return string_value((const uint8_t*)text, (size_t)n);
+    case 1114: case 1184:
+        if (len != 8) break;
+        n = timestamp_text(text, sizeof text, rd_s64(p));
+        if (n < 0) break;
+        if (oid == 1184 && (size_t)n + 3 < sizeof text) {
+            memcpy(text + n, "+00", 3);
+            n += 3;
+        }
+        return string_value((const uint8_t*)text, (size_t)n);
+    case 2950: {
+        static const char hex[] = "0123456789abcdef";
+        int i, o = 0;
+        if (len != 16) break;
+        for (i = 0; i < 16; ++i) {
+            if (i == 4 || i == 6 || i == 8 || i == 10)
+                text[o++] = '-';
+            text[o++] = hex[p[i] >> 4];
+            text[o++] = hex[p[i] & 15];
+        }
+        return string_value((const uint8_t*)text, (size_t)o);
+    }
+    case 1007: case 1016: case 1021: case 1022:
+        return array_value(dc, p, len, oid);
+    default:
+        dc->err = "pg: binary decode unsupported for type oid";
+        return 0;
+    }
+    dc->err = "pg: bad binary column length";
+    return 0;
+}
+
+static aura_v fail(const char* msg) { return g_host->make_error(msg); }
+
+static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
+    aura_bytes_view buf, oidv;
+    int64_t off = 0;
+    size_t ncols, pos, cap = 256, nrows = 0;
+    uint32_t* oids;
+    aura_v* cols;
+    aura_v* rows;
+    aura_v out[2];
+    decoder dc;
+    size_t i;
+    if (nargs != 4 || g_host->bytes_view(args[0], &buf) != 0 || g_host->as_int(args[1], &off) != 0 ||
+        g_host->bytes_view(args[2], &oidv) != 0 || off < 0 || (size_t)off > buf.len || oidv.len % 4 != 0)
+        return fail("pg: decode_rows expects buf off oids null");
+    ncols = oidv.len / 4;
+    if (ncols > MAX_COLS)
+        return fail("pg: too many columns");
+    oids = malloc(sizeof *oids * (ncols + 1));
+    cols = malloc(sizeof *cols * (ncols + 1));
+    rows = malloc(sizeof *rows * cap);
+    if (!oids || !cols || !rows) {
+        free(oids);
+        free(cols);
+        free(rows);
+        return fail("pg: out of memory");
+    }
+    for (i = 0; i < ncols; ++i) {
+        oids[i] = rd_u32(oidv.data + 4 * i);
+        if (!is_supported(oids[i])) {
+            free(oids);
+            free(cols);
+            free(rows);
+            return fail("pg: binary decode unsupported for type oid");
+        }
+    }
+    dc.null = args[3];
+    dc.err = 0;
+    pos = (size_t)off;
+    while (pos + 5 <= buf.len && buf.data[pos] == 'D') {
+        uint32_t mlen = rd_u32(buf.data + pos + 1);
+        const uint8_t* body = buf.data + pos + 5;
+        size_t end, c;
+        int16_t n;
+        if (mlen < 6 || pos + 1 + (size_t)mlen > buf.len)
+            break; /* incomplete: the caller reads more */
+        end = pos + 1 + (size_t)mlen;
+        n = rd_s16(body);
+        if (n < 0 || (size_t)n != ncols) {
+            free(oids);
+            free(cols);
+            free(rows);
+            return fail("pg: DataRow column count does not match the RowDescription");
+        }
+        c = pos + 7;
+        for (i = 0; i < ncols; ++i) {
+            int32_t len;
+            if (c + 4 > end)
+                break;
+            len = rd_s32(buf.data + c);
+            c += 4;
+            if (len < 0) {
+                cols[i] = dc.null;
+                continue;
+            }
+            if (c + (size_t)len > end)
+                break;
+            cols[i] = column_value(&dc, oids[i], buf.data + c, len);
+            if (dc.err)
+                break;
+            c += (size_t)len;
+        }
+        if (dc.err || i != ncols) {
+            free(oids);
+            free(cols);
+            free(rows);
+            return fail(dc.err ? dc.err : "pg: malformed DataRow");
+        }
+        if (nrows == cap) {
+            aura_v* grown = realloc(rows, sizeof *rows * cap * 2);
+            if (!grown) {
+                free(oids);
+                free(cols);
+                free(rows);
+                return fail("pg: out of memory");
+            }
+            rows = grown;
+            cap *= 2;
+        }
+        rows[nrows++] = g_host->make_list(cols, ncols);
+        pos = end;
+    }
+    out[0] = g_host->make_list(rows, nrows);
+    out[1] = g_host->make_int((int64_t)pos);
+    free(oids);
+    free(cols);
+    free(rows);
+    return g_host->make_vector(out, 2);
+}
+
+static aura_v pg_supported(const aura_v* args, size_t nargs) {
+    int64_t oid = 0;
+    if (nargs != 1 || g_host->as_int(args[0], &oid) != 0 || oid < 0 || oid > 0xffffffffLL)
+        return g_host->make_int(0);
+    return g_host->make_int(is_supported((uint32_t)oid));
+}
+
+static void publish(void (*reg)(const aura_prim_desc*), const char* name, const char* sig, uint32_t flags,
+                    aura_v (*fn)(const aura_v*, size_t)) {
+    aura_prim_desc d;
+    memset(&d, 0, sizeof d);
+    d.name = name;
+    d.sig = sig;
+    d.effects = 0;
+    d.flags = flags;
+    d.fn = fn;
+    reg(&d);
+}
+
+int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*)) {
+    g_host = host;
+    if (host->size < offsetof(aura_host_api, make_list) + sizeof(void*) || host->make_list == 0 ||
+        host->make_vector == 0)
+        return -1; /* needs aura#5841; aura-pg falls back to the Aura decoder */
+    publish(reg, "decode_rows", "(Bytes Int Bytes Any) -> Vector", 0, pg_decode_rows);
+    publish(reg, "supported", "(Int) -> Int", AURA_EXT_PURE, pg_supported);
+    return 0;
+}

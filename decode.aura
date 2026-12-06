@@ -17,15 +17,23 @@
 ;   "pg: binary decode unsupported for type oid N" instead of dropping it.
 ;   (pg-binary-oid? oid) → #t when pg-decode-binary handles oid.
 ;
-; This is the pure-Aura fallback. The optional native aura_pg_ext
-; (binary DataRow batch decode) is not shipped yet.
+;   (pg-install-native! nat) installs the optional native decoder: nat is
+;   what pg-native's (pg-native-load [path]) returns, a pair
+;   (decode_rows . supported), or #f (then nothing changes). The native
+;   part is its own package (native/aura.toml, needs ffi and
+;   [allow-native] pg-native = true) so this package stays pure Aura.
+;   Without it everything uses the pure-Aura decoder, with the same
+;   results. (pg-native?) → #t once installed.
+;   (pg-native-decode buf off oids) → #(rows next-off) | error, the batch
+;   decode of consecutive binary DataRows (client.aura uses it).
 
 (require "std/bytes" all:)
 (require "std/crypto" all:)
 (require "std/string" all:)
 (require "std/bitwise" all:)
 
-(export pg-decode-text pg-decode-row pg-oid pg-decode-binary pg-binary-oid?)
+(export pg-decode-text pg-decode-row pg-oid pg-decode-binary pg-binary-oid?
+        pg-install-native! pg-native? pg-native-decode pg-native-oid? pg-oids->bytes)
 
 (define pg-oid
   (list (cons 'bool 16) (cons 'bytea 17) (cons 'int8 20) (cons 'int2 21)
@@ -203,3 +211,26 @@
               ((= oid 1022) (decode-binary-array b f64))
               (else (error (string-append "pg: binary decode unsupported for type oid "
                                           (number->string oid))))))))
+
+; ── optional native decoder (native/pg_ext.c) ───────────────────────
+
+(define native-decode #f)
+(define native-supported #f)
+
+(define (pg-install-native! nat)
+  (when (and (pair? nat) (procedure? (car nat)) (procedure? (cdr nat)))
+    (set! native-supported (cdr nat))
+    (set! native-decode (car nat)))
+  (if native-decode #t #f))
+
+(define (pg-native?) (if native-decode #t #f))
+(define (pg-native-oid? oid) (and native-supported (= 1 (native-supported oid))))
+
+; type OIDs as big-endian u32s, the layout decode_rows reads
+(define (pg-oids->bytes oids)
+  (let ((b (make-bytes (* 4 (length oids)) 0)))
+    (let loop ((i 0) (os oids))
+      (if (null? os) b
+          (begin (bytes-set! b (* 4 i) (car os) 'u32be) (loop (+ i 1) (cdr os)))))))
+
+(define (pg-native-decode buf off oids) (native-decode buf off oids 'null))

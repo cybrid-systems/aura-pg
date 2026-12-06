@@ -1,0 +1,10 @@
+; bench_body.aura with the native decoder installed (aura-pg#7). Run from
+; an app that depends on aura-pg and pg-native with
+; [allow-native] pg-native = true: aura run --grant network,ffi
+; bench_native.aura (run-tests.sh does this when AURA_PG_BENCH=1).
+(require "aura-pg/decode" all:)
+(require "pg-native/native" all:)
+(require "./bench_body.aura")
+(unless (pg-install-native! (pg-native-load))
+  (display "native aura_pg_ext: not loaded (set AURA_PG_EXT)") (newline))
+(bench-decode)

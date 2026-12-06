@@ -58,11 +58,38 @@ PGHOST=127.0.0.1 PGUSER=… PGPASSWORD=… ./run-tests.sh   # 再加真实 PG �
 AURA_PG_BENCH=1 PGHOST=… ./run-tests.sh          # 再加 1 万行 × 8 列解码基准
 ```
 
+## 可选原生解码（pg-native）
+
+二进制格式的 DataRow 可以交给 `native/pg_ext.c`（经 `aura_ext`）一次解完，结果与纯 Aura 解码逐值相同。它是 `native/` 下单独的包 `pg-native`（声明 `ffi`），所以 `aura-pg` 本身仍只需要 `network`，不用原生代码的应用不受影响。
+
+```sh
+AURA_INCLUDE=<aura>/include native/build.sh          # 生成 native/libaura_pg_ext.so
+aura add pg-native --path <aura-pg>/native
+```
+
+应用的 `aura.toml` 写 `[allow-native]` 下 `pg-native = true`（原生代码是完全信任），运行时授予 `ffi`：
+
+```scheme
+(require "aura-pg/decode" all:)
+(require "pg-native/native" all:)
+(pg-install-native! (pg-native-load))   ; 路径默认 $AURA_PG_EXT；失败返回 #f，继续走纯 Aura
+```
+
+装上后，所有列都是二进制且类型受支持的结果集走原生解码，否则仍走纯 Aura。需要 Aura ≥ aura#5841（host 能构造混合值 vector / list），更早的 host 上加载失败、自动退回。
+
 CI（`.github/workflows/ci.yml`）：一个无服务 job 只跑夹具；另外用 GitHub Actions 的 `postgres:16` / `postgres:17` 服务容器（开启 SCRAM）跑集成测试和基准。
 
 ## 现状与限制
 
-- 可选的原生 DataRow 批量解码扩展还没有：当前 `aura_ext` 的 host API 不能构造混合值的 vector/list（aura#5841）。纯 Aura 解码 1 万行 × 8 列目前要秒级：本机 PG 17 上文本格式约 7.3 s、二进制格式约 17.6 s（解释器每次调用约 2 µs，见 aura#5838），离 3 ms 的目标差得远。
+- 1 万行 × 8 列（int4、int8、text、float8、bool、timestamp、bytea、float4[]），本机 PG 17，解释器（Aura main ab9f0566a）：
+
+  | 路径 | 查询端到端 | 只算解码 |
+  |---|---|---|
+  | 纯 Aura，文本格式 | 5.2 s | — |
+  | 纯 Aura，二进制格式 | 13.1 s | 10.7 s |
+  | 原生解码（pg-native），二进制格式 | 58–130 ms | 14–24 ms |
+
+  原生解码离 3 ms 的目标还差约 5–8 倍：callgrind 里每行约 1.2 万条指令几乎都在 host 侧逐值构造 Aura 值（`make_list` 每个 pair 约 560 条，`make_string` 约 1.2k），见 aura#5856。
 - 在 Aura 修复 aura#5839 之前，包里在 catch 中先复制错误消息再清理。
 - `--jit` 暂时解析不到包内自名 require（aura#5840），会退回解释器，结果不变。
 - 非目标：COPY、主备切换、迁移、TLS（等 aura-tls）。
