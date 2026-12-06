@@ -309,12 +309,70 @@ static aura_v make_rows_now(const aura_v* cells, size_t nrows, size_t ncols) {
 #define CELL_ARENA 0x100u
 
 typedef struct typed_batch {
+    int64_t day;      /* the day day_text holds (rows of one query mostly share days) */
+    int day_len;      /* 0: empty */
+    char day_text[16];
     aura_cell* cells;
     char* text;
     size_t text_len, text_cap;
     double* nums;
     size_t nums_len, nums_cap;
 } typed_batch;
+
+/* date_text through the batch's one-day cache. */
+static int cached_date(typed_batch* tb, char* out, size_t cap, int64_t days) {
+    if (tb->day_len <= 0 || tb->day != days) {
+        int n = date_text(tb->day_text, sizeof tb->day_text, days);
+        if (n < 0 || (size_t)n >= sizeof tb->day_text) {
+            tb->day_len = 0; /* too long to cache: format in place */
+            return date_text(out, cap, days);
+        }
+        tb->day = days;
+        tb->day_len = n;
+    }
+    if ((size_t)tb->day_len >= cap)
+        return -1;
+    memcpy(out, tb->day_text, (size_t)tb->day_len + 1);
+    return tb->day_len;
+}
+
+/* timestamp_text with the date part from the cache; same text. */
+static int cached_timestamp(typed_batch* tb, char* out, size_t cap, int64_t us) {
+    const int64_t day_us = 86400000000LL;
+    int64_t days = us / day_us;
+    int64_t rest, secs, frac;
+    int n;
+    if (us % day_us < 0)
+        days -= 1;
+    rest = us - days * day_us;
+    secs = rest / 1000000;
+    frac = rest % 1000000;
+    n = cached_date(tb, out, cap, days);
+    if (n < 0 || (size_t)n + 17 > cap)
+        return -1;
+    out[n] = ' ';
+    two(out + n + 1, (int)(secs / 3600));
+    out[n + 3] = ':';
+    two(out + n + 4, (int)(secs % 3600 / 60));
+    out[n + 6] = ':';
+    two(out + n + 7, (int)(secs % 60));
+    n += 9;
+    if (frac != 0) {
+        int k = 6, j;
+        char f[6];
+        for (j = 5; j >= 0; --j) {
+            f[j] = (char)('0' + frac % 10);
+            frac /= 10;
+        }
+        while (k > 1 && f[k - 1] == '0')
+            --k;
+        out[n++] = '.';
+        for (j = 0; j < k; ++j)
+            out[n++] = f[j];
+    }
+    out[n] = 0;
+    return n;
+}
 
 static int has_make_rows_typed(void) {
     return g_host->size >= offsetof(aura_host_api, make_rows_typed) + sizeof(void*) &&
@@ -479,12 +537,12 @@ static int column_cell(decoder* dc, typed_batch* tb, aura_cell* cell, uint32_t o
     switch (oid) {
     case 1082:
         if (len != 4) break;
-        n = date_text(text, sizeof text, rd_s32(p));
+        n = cached_date(tb, text, sizeof text, rd_s32(p));
         if (n < 0) break;
         return arena_text(tb, cell, text, (size_t)n) == 0 ? 0 : (dc->err = "pg: out of memory", -1);
     case 1114: case 1184:
         if (len != 8) break;
-        n = timestamp_text(text, sizeof text, rd_s64(p));
+        n = cached_timestamp(tb, text, sizeof text, rd_s64(p));
         if (n < 0) break;
         if (oid == 1184 && (size_t)n + 3 < sizeof text) {
             memcpy(text + n, "+00", 3);
