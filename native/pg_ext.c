@@ -576,9 +576,36 @@ static aura_v decode_rows_typed(const aura_bytes_view* buf, size_t pos, const ui
     aura_v out[2];
     const char* err = 0;
     memset(&tb, 0, sizeof tb);
+    {
+        /* Size the cell, text and float buffers from the complete DataRows
+         * already in buf (a header walk), so the decode does not realloc. */
+        size_t scan = pos, rows = 0, body = 0;
+        while (scan + 5 <= buf->len && buf->data[scan] == 'D') {
+            uint32_t mlen = rd_u32(buf->data + scan + 1);
+            if (mlen < 6 || scan + 1 + (size_t)mlen > buf->len)
+                break;
+            ++rows;
+            body += mlen;
+            scan += 1 + (size_t)mlen;
+        }
+        if (rows > cap)
+            cap = rows;
+        tb.text_cap = 2 * body + 64;
+        tb.text = malloc(tb.text_cap);
+        tb.nums_cap = body / 8 + 16;
+        tb.nums = malloc(tb.nums_cap * sizeof *tb.nums);
+        if (!tb.text || !tb.nums) {
+            free(tb.text);
+            free(tb.nums);
+            return fail("pg: out of memory");
+        }
+    }
     tb.cells = malloc(sizeof *tb.cells * cap * ncols);
-    if (!tb.cells)
+    if (!tb.cells) {
+        free(tb.text);
+        free(tb.nums);
         return fail("pg: out of memory");
+    }
     dc.null = null;
     dc.err = 0;
     while (pos + 5 <= buf->len && buf->data[pos] == 'D') {
