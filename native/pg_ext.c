@@ -281,6 +281,26 @@ static aura_v column_value(decoder* dc, uint32_t oid, const uint8_t* p, int32_t 
 
 static aura_v fail(const char* msg) { return g_host->make_error(msg); }
 
+/* aura#5856 make_rows: every row pair minted in one host call. Compiled
+ * only against a header that declares it; used only when the running host
+ * fills it in (size check), else one make_list per row as before. */
+#ifdef AURA_EXT_HAS_MAKE_ROWS
+static int has_make_rows(void) {
+    return g_host->size >= offsetof(aura_host_api, make_rows) + sizeof(void*) && g_host->make_rows != 0;
+}
+static aura_v make_rows_now(const aura_v* cells, size_t nrows, size_t ncols) {
+    return g_host->make_rows(cells, nrows, ncols);
+}
+#else
+static int has_make_rows(void) { return 0; }
+static aura_v make_rows_now(const aura_v* cells, size_t nrows, size_t ncols) {
+    (void)cells;
+    (void)nrows;
+    (void)ncols;
+    return fail("pg: make_rows unavailable");
+}
+#endif
+
 static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
     aura_bytes_view buf, oidv;
     int64_t off = 0;
@@ -291,6 +311,8 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
     aura_v out[2];
     decoder dc;
     size_t i;
+    int use_rows;
+    size_t stride;
     if (nargs != 4 || g_host->bytes_view(args[0], &buf) != 0 || g_host->as_int(args[1], &off) != 0 ||
         g_host->bytes_view(args[2], &oidv) != 0 || off < 0 || (size_t)off > buf.len || oidv.len % 4 != 0)
         return fail("pg: decode_rows expects buf off oids null");
@@ -299,7 +321,9 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
         return fail("pg: too many columns");
     oids = malloc(sizeof *oids * (ncols + 1));
     cols = malloc(sizeof *cols * (ncols + 1));
-    rows = malloc(sizeof *rows * cap);
+    use_rows = has_make_rows() && ncols > 0;
+    stride = use_rows ? ncols : 1;
+    rows = malloc(sizeof *rows * cap * stride);
     if (!oids || !cols || !rows) {
         free(oids);
         free(cols);
@@ -358,7 +382,7 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
             return fail(dc.err ? dc.err : "pg: malformed DataRow");
         }
         if (nrows == cap) {
-            aura_v* grown = realloc(rows, sizeof *rows * cap * 2);
+            aura_v* grown = realloc(rows, sizeof *rows * cap * 2 * stride);
             if (!grown) {
                 free(oids);
                 free(cols);
@@ -368,10 +392,16 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
             rows = grown;
             cap *= 2;
         }
-        rows[nrows++] = g_host->make_list(cols, ncols);
+        if (use_rows) {
+            /* rows holds the cells row major; cap counts rows */
+            memcpy(rows + nrows * ncols, cols, sizeof *cols * ncols);
+            ++nrows;
+        } else {
+            rows[nrows++] = g_host->make_list(cols, ncols);
+        }
         pos = end;
     }
-    out[0] = g_host->make_list(rows, nrows);
+    out[0] = use_rows ? make_rows_now(rows, nrows, ncols) : g_host->make_list(rows, nrows);
     out[1] = g_host->make_int((int64_t)pos);
     free(oids);
     free(cols);
