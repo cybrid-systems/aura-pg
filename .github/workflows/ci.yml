@@ -50,6 +50,12 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: build native decoder (pg-native)
+        run: |
+          mkdir -p "$RUNNER_TEMP/aura/include" "$RUNNER_TEMP/aura/lib"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/include/aura_ext.h -o "$RUNNER_TEMP/aura/include/aura_ext.h"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/lib/aura_value_abi.h -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          AURA_INCLUDE="$RUNNER_TEMP/aura/include" native/build.sh
       - name: tests
         env:
           PGHOST: 127.0.0.1

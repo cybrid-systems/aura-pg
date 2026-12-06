@@ -1,0 +1,24 @@
+; pg-native/native — loads the optional binary DataRow decoder
+; (pg_ext.c through aura_ext) for aura-pg (aura-pg#7).
+;
+;   (pg-native-load [path]) → (decode_rows . supported) | #f
+;     path defaults to $AURA_PG_EXT, then native/libaura_pg_ext.so
+;     (relative to the working directory). #f when the library is missing, fails to load, or the host
+;     predates aura#5841 (aura_ext_init refuses). Hand the result to
+;     aura-pg/decode's pg-install-native!.
+;
+; Needs the ffi grant and [allow-native] pg-native = true.
+(require "std/ffi" all:)
+(require "std/string" all:)
+
+(export pg-native-load)
+
+(define (default-path)
+  (let ((e (getenv "AURA_PG_EXT")))
+    (if (and e (not (string=? e ""))) e "native/libaura_pg_ext.so")))
+
+(define (pg-native-load . path)
+  (let ((img (ext:load (if (pair? path) (car path) (default-path)) "pg-native")))
+    (if (error? img) #f
+        (let ((d (ext:func img "decode_rows")) (s (ext:func img "supported")))
+          (if (or (error? d) (error? s)) #f (cons d s))))))

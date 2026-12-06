@@ -1,0 +1,15 @@
+[package]
+name = "pg-native"
+version = "0.1.0"
+aura = ">=0.3.9"
+license = "Apache-2.0"
+capabilities = ["ffi"]
+exports = ["pg-native/native"]
+
+# aura-pg 的可选原生解码（pg_ext.c，经 aura_ext）。单独成包，aura-pg 本身
+# 保持纯 Aura。应用：aura add pg-native --path <aura-pg>/native，
+# aura.toml 写 [allow-native] pg-native = true，然后
+#   (pg-install-native! (pg-native-load))
+[native]
+abi = 1
+targets = ["linux-x86_64-gnu", "linux-arm64-gnu"]

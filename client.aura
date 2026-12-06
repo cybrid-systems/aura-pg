@@ -138,6 +138,25 @@
                  (let ((oldest (car (reverse notes))))
                    (set! notes (reverse (cdr (reverse notes))))
                    oldest)))
+            ; aura-pg#7: decode the run of binary DataRows at the read
+            ; position natively. → list of row batches (oldest first), or
+            ; an error value (nothing consumed; the Aura path takes over).
+            ((eq? op 'native-rows)
+             (let ((oids (car args)))
+               (let loop ((batches (list)))
+                 (let ((r (pg-native-decode buf off oids)))
+                   (if (error? r)
+                       (if (null? batches) r (reverse batches))
+                       (let ((rows (vector-ref r 0)))
+                         (set! off (vector-ref r 1))
+                         (let ((acc (if (null? rows) batches (cons rows batches))))
+                           ; another message type next: done; at the end
+                           ; of the buffer or inside a DataRow: read more
+                           (if (and (< off (bytes-length buf)) (not (= (bytes-ref buf off) 68)))
+                               (reverse acc)
+                               (if (eq? (fill! #f) 'timeout)
+                                   (error "pg: timed out waiting for the server")
+                                   (loop acc))))))))))
             ((eq? op 'set-error) (set! last-error (car args)))
             ((eq? op 'last-error) last-error)
             ((eq? op 'closed?) closed)
@@ -246,6 +265,19 @@
              (pg-decode-text (pg-field f 'type-oid) c)))
        fields columns))
 
+; every column binary and of a type the native decoder handles
+(define (native-fields? fields)
+  (and (pg-native?) (pair? fields)
+       (let loop ((fs fields))
+         (or (null? fs)
+             (and (= (pg-field (car fs) 'format) 1) (pg-native-oid? (pg-field (car fs) 'type-oid))
+                  (loop (cdr fs)))))))
+
+; row batches (oldest first) → one row list, newest first
+(define (newest-first batches)
+  (let loop ((bs batches) (acc (list)))
+    (if (null? bs) acc (loop (cdr bs) (append (reverse (car bs)) acc)))))
+
 ; Collect results until ReadyForQuery. rows are gathered newest first.
 (define (collect conn)
   (let loop ((fields (list)) (rows (list)) (results (list)) (err #f))
@@ -256,7 +288,14 @@
               (err (conn 'set-error err) (error (pg-error-message err)))
               (else (reverse results))))
        ((eq? t 'error) (loop (list) (list) results (if (string? err) err m)))
-       ((eq? t 'row-description) (loop (pg-field m 'fields) (list) results err))
+       ((eq? t 'row-description)
+        (let ((fields (pg-field m 'fields)))
+          (if (native-fields? fields)
+              (let ((batches (conn 'native-rows (pg-oids->bytes (map (lambda (f) (pg-field f 'type-oid)) fields)))))
+                (if (error? batches)
+                    (loop fields (list) results err)
+                    (loop fields (newest-first batches) results err)))
+              (loop fields (list) results err))))
        ((eq? t 'data-row)
         ; a value we cannot decode must not leave the rest of the reply
         ; unread: keep draining to ReadyForQuery, then raise

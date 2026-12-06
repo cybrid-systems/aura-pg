@@ -6,5 +6,6 @@ license = "Apache-2.0"
 capabilities = ["network"]
 exports = ["aura-pg/client", "aura-pg/pool", "aura-pg/wire", "aura-pg/scram", "aura-pg/decode"]
 
-# 可选的 DataRow 批量解码原生扩展（aura#5705）尚未提供；启用后应用还须在
-# 自己的 aura.toml 里写 [allow-native]。
+# 可选的二进制 DataRow 批量解码原生扩展在 native/ 下，是单独的包
+# pg-native（声明 ffi，应用须写 [allow-native] pg-native = true）。
+# 本包保持纯 Aura，只需要 network。

@@ -1,0 +1,86 @@
+; 10 000 rows × 8 columns (#5705 / aura-pg#7 acceptance): the pure-Aura
+; text and binary paths, and the optional native decoder when one is
+; installed (tests/bench_native.aura installs it, then runs this file).
+;   query ms   pg-execute end to end (network, framing, decode, result)
+;   decode ms  the decode alone, over the recorded reply of one query:
+;              pure Aura = pg-decode-binary per DataRow, native = one
+;              pg-native-decode call over all DataRows
+; Env as in integration_test.aura.
+; (bench-decode) runs it; bench_decode.aura (pure Aura) and
+; bench_native.aura (native decoder installed first) call it.
+(require "std/bytes" all:)
+(require "std/string" all:)
+(require "aura-pg/client" all:)
+(require "aura-pg/wire" all:)
+(require "aura-pg/decode" all:)
+
+(export bench-decode)
+
+(define (bench-decode)
+  (define (env k d) (let ((v (getenv k))) (if (and v (not (string=? v ""))) v d)))
+  (define host (env "PGHOST" "127.0.0.1"))
+  (define port (string->number (env "PGPORT" "5432")))
+  (define user (env "PGUSER" "postgres"))
+  (define db (env "PGDATABASE" "postgres"))
+  (define pw (env "PGPASSWORD" ""))
+  (define sql "SELECT i, i::int8 * 2, 'name-' || i, i * 0.5::float8, i % 2 = 0, timestamp '2026-01-01' + i * interval '1 second', '\\x0102'::bytea, ARRAY[i, 0.5]::float4[] FROM generate_series(1, 10000) i")
+
+  ; a TCP transport that also keeps every received chunk
+  (define recorded (list))
+  (define (recording t)
+    (list (cons 'send (cdr (assq 'send t)))
+          (cons 'recv (lambda (ms) (let ((r ((cdr (assq 'recv t)) ms)))
+                                     (when (bytes? r) (set! recorded (cons r recorded)))
+                                     r)))
+          (cons 'close (cdr (assq 'close t)))))
+  (define c (pg-connect-transport (recording (pg-tcp-transport host port 30000)) user db pw))
+  (pg-query c "SET TimeZone = 'UTC'")
+
+  (define (best-of n thunk)
+    (thunk)                               ; warm-up
+    (let loop ((k 0) (b 1000000000) (r #f))
+      (if (= k n) (cons b r)
+          (let* ((t0 (monotonic-ms)) (x (thunk)) (t1 (monotonic-ms)))
+            (loop (+ k 1) (min b (- t1 t0)) x)))))
+
+  (define (query fmt) (lambda () (pg-execute c sql (list) fmt)))
+  (define (show label best)
+    (let ((rows (pg-rows (cdr best))))
+      (display label) (display ": rows ") (display (length rows)) (display " cols ")
+      (display (length (car rows))) (display " query best-of-3 ms ") (display (car best)) (newline)
+      rows))
+
+  (define text-rows (show "text   (Aura)" (best-of 3 (query 'text))))
+  (define native (pg-native?))
+  (define binary-rows (show (if native "binary (native)" "binary (Aura)") (best-of 3 (query 'binary))))
+  (display "  last ") (write (list-ref binary-rows 9999)) (newline)
+
+  ; decode alone: record one binary reply, find its DataRows
+  (set! recorded (list))
+  (define reply (pg-execute c sql (list) 'binary))
+  (define buf (apply bytes-append (reverse recorded)))
+  (define (data-rows b off acc)             ; → (first-D-offset . DataRow bodies)
+    (let ((m (pg-split-message b off)))
+      (if (not m) (reverse acc)
+          (data-rows b (caddr m) (if (char=? (car m) #\D) (cons (cons off (cadr m)) acc) acc)))))
+  (define rows-at (data-rows buf 0 (list)))
+  (define first-d (car (car rows-at)))
+  (define fields (pg-fields reply))
+  (define oids (map (lambda (f) (cdr (assq 'type-oid f))) fields))
+  (define (aura-decode)
+    (map (lambda (d)
+           (map (lambda (oid col) (pg-decode-binary oid col)) oids
+                (cdr (assq 'columns (pg-decode-message #\D (cdr d))))))
+         rows-at))
+  (define aura-best (best-of 3 aura-decode))
+  (display "decode (Aura binary) rows ") (display (length (cdr aura-best)))
+  (display " best-of-3 ms ") (display (car aura-best)) (newline)
+  (when native
+    (let* ((ob (pg-oids->bytes oids))
+           (nb (best-of 5 (lambda () (pg-native-decode buf first-d ob)))))
+      (display "decode (native) rows ") (display (length (vector-ref (cdr nb) 0)))
+      (display " best-of-5 ms ") (display (car nb)) (newline)
+      (display "  native decode equals Aura decode: ")
+      (display (equal? (vector-ref (cdr nb) 0) (cdr aura-best))) (newline)))
+  (unless native (display "native decoder: not installed (bench_native.aura installs it)") (newline))
+  (pg-close c))
