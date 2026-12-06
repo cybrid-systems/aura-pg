@@ -1,0 +1,25 @@
+(require "std/bytes" all:)
+(require "aura-pg/scram" all:)
+
+; RFC 7677 section 3 test vector
+(define nonce "rOprNGfwEbeRWgbNEkqO")
+(define bare (scram-client-first "user" nonce))
+(display (scram-client-first-message bare)) (newline)
+(define server-first "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+(define final (scram-client-final "pencil" bare server-first nonce))
+(display (car final)) (newline)
+(display (cdr final)) (newline)
+(display (scram-verify-server-final "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=" (cdr final))) (newline)
+(display (try (scram-verify-server-final "v=AAAA" (cdr final)) (catch (e) "rejected bad signature"))) (newline)
+(display (try (scram-parse-server-first "r=other,s=AA==,i=1" nonce) (catch (e) "rejected foreign nonce"))) (newline)
+(display (try (scram-verify-server-final "e=invalid-proof" (cdr final)) (catch (e) "rejected server error"))) (newline)
+
+; base64 round trips
+(display (scram-base64-encode (string->bytes "f"))) (newline)
+(display (scram-base64-encode (string->bytes "fo"))) (newline)
+(display (scram-base64-encode (string->bytes "foo"))) (newline)
+(display (bytes->string (scram-base64-decode "Zm9vYg=="))) (newline)
+(display (bytes->string (scram-base64-decode "Zm9vYmE="))) (newline)
+(display (bytes->string (scram-base64-decode "Zm9vYmFy"))) (newline)
+(display (= (string-length (scram-nonce)) 24)) (newline)
+(display (scram-client-first "a=b,c" "n")) (newline)

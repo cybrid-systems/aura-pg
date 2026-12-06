@@ -1,0 +1,136 @@
+; aura-pg/scram — SCRAM-SHA-256 client (RFC 5802 / RFC 7677) for PG auth (#5705)
+;
+;   (scram-nonce)                                → fresh base64 nonce (18 random bytes)
+;   (scram-client-first user nonce)              → client-first-message-bare
+;   (scram-client-first-message bare)            → "n,,"+bare (gs2 header: no channel binding)
+;   (scram-parse-server-first msg client-nonce)  → (("r" . nonce) ("s" . salt-b64) ("i" . "4096"))
+;   (scram-client-final password bare server-first client-nonce)
+;        → (client-final-message . expected-server-signature-b64)
+;   (scram-verify-server-final msg expected)     → #t, or an error
+;   (scram-base64-encode bytes) (scram-base64-decode string) → bytes
+;
+; PostgreSQL ignores the SCRAM user name (it uses the startup user), so
+; aura-pg sends an empty one. The password is used as UTF-8 without
+; SASLprep; non-ASCII passwords that SASLprep would change are not
+; supported yet.
+
+(require "std/bytes" all:)
+(require "std/bitwise" all:)
+(require "std/crypto" all:)
+(require "std/string" all:)
+
+(export scram-nonce scram-client-first scram-client-first-message
+        scram-parse-server-first scram-client-final scram-verify-server-final
+        scram-base64-encode scram-base64-decode)
+
+(define b64-alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+(define (b64-char i) (string-ref b64-alphabet i))
+
+(define (scram-base64-encode b)
+  (let ((n (bytes-length b)))
+    (let loop ((i 0) (acc (list)))
+      (if (>= i n)
+          (list->string (reverse acc))
+          (let* ((b0 (bytes-ref b i))
+                 (b1 (if (< (+ i 1) n) (bytes-ref b (+ i 1)) 0))
+                 (b2 (if (< (+ i 2) n) (bytes-ref b (+ i 2)) 0))
+                 (w (+ (* b0 65536) (* b1 256) b2))
+                 (c0 (b64-char (arithmetic-shift w -18)))
+                 (c1 (b64-char (bitwise-and (arithmetic-shift w -12) 63)))
+                 (c2 (if (< (+ i 1) n) (b64-char (bitwise-and (arithmetic-shift w -6) 63)) #\=))
+                 (c3 (if (< (+ i 2) n) (b64-char (bitwise-and w 63)) #\=)))
+            (loop (+ i 3) (cons c3 (cons c2 (cons c1 (cons c0 acc))))))))))
+
+(define (b64-value c)
+  (let ((k (char->integer c)))
+    (cond ((and (>= k 65) (<= k 90)) (- k 65))
+          ((and (>= k 97) (<= k 122)) (+ 26 (- k 97)))
+          ((and (>= k 48) (<= k 57)) (+ 52 (- k 48)))
+          ((= k 43) 62)
+          ((= k 47) 63)
+          (else (error "scram: invalid base64 character" c)))))
+
+(define (list->bytes lst)
+  (let ((out (make-bytes (length lst) 0)))
+    (let loop ((i 0) (l lst))
+      (if (null? l) out (begin (bytes-set! out i (car l)) (loop (+ i 1) (cdr l)))))))
+
+(define (scram-base64-decode s)
+  (let* ((chars (filter (lambda (c) (not (char=? c #\=))) (string->list s)))
+         (vals (map b64-value chars)))
+    (let loop ((v vals) (acc (list)))
+      (cond ((null? v) (list->bytes (reverse acc)))
+            ((null? (cdr v)) (error "scram: truncated base64" s))
+            (else
+             (let* ((a (car v)) (b (cadr v))
+                    (c (if (pair? (cddr v)) (caddr v) #f))
+                    (d (if (and c (pair? (cdddr v))) (cadddr v) #f))
+                    (w (+ (* a 262144) (* b 4096) (* (or c 0) 64) (or d 0)))
+                    (acc1 (cons (arithmetic-shift w -16) acc))
+                    (acc2 (if c (cons (bitwise-and (arithmetic-shift w -8) 255) acc1) acc1))
+                    (acc3 (if d (cons (bitwise-and w 255) acc2) acc2)))
+               (loop (if d (cddddr v) (list)) acc3)))))))
+
+(define (bytes-xor a b)
+  (let* ((n (bytes-length a)) (out (make-bytes n 0)))
+    (let loop ((i 0))
+      (if (= i n) out
+          (begin (bytes-set! out i (bitwise-xor (bytes-ref a i) (bytes-ref b i)))
+                 (loop (+ i 1)))))))
+
+(define (scram-nonce) (scram-base64-encode (random-bytes 18)))
+
+; RFC 5802 saslname: "=" → "=3D", "," → "=2C"
+(define (sasl-name s) (string-replace (string-replace s "=" "=3D") "," "=2C"))
+
+(define (scram-client-first user nonce)
+  (string-append "n=" (sasl-name user) ",r=" nonce))
+
+(define (scram-client-first-message bare) (string-append "n,," bare))
+
+(define (parse-attributes msg)
+  (map (lambda (part)
+         (if (and (>= (string-length part) 2) (char=? (string-ref part 1) #\=))
+             (cons (substring part 0 1) (substring part 2 (string-length part)))
+             (error "scram: malformed attribute" part)))
+       (string-split msg ",")))
+
+(define (attr attrs key)
+  (let ((hit (assoc key attrs)))
+    (if hit (cdr hit) (error "scram: server message lacks attribute" key))))
+
+(define (scram-parse-server-first msg client-nonce)
+  (let* ((attrs (parse-attributes msg))
+         (r (attr attrs "r"))
+         (i (string->number (attr attrs "i"))))
+    (attr attrs "s")
+    (cond ((assoc "e" attrs) (error "scram: server error" (cdr (assoc "e" attrs))))
+          ((not (string-prefix? r client-nonce)) (error "scram: server nonce does not extend the client nonce"))
+          ((= (string-length r) (string-length client-nonce)) (error "scram: server added no nonce"))
+          ((or (not i) (< i 1)) (error "scram: bad iteration count" (attr attrs "i")))
+          (else attrs))))
+
+(define (scram-client-final password bare server-first client-nonce)
+  (let* ((attrs (scram-parse-server-first server-first client-nonce))
+         (nonce (attr attrs "r"))
+         (salt (scram-base64-decode (attr attrs "s")))
+         (iterations (string->number (attr attrs "i")))
+         (salted (pbkdf2-sha256 password salt iterations 32))
+         (client-key (hmac 'sha256 salted "Client Key"))
+         (stored-key (sha256 client-key))
+         (without-proof (string-append "c=biws,r=" nonce))
+         (auth-message (string-append bare "," server-first "," without-proof))
+         (client-signature (hmac 'sha256 stored-key auth-message))
+         (proof (bytes-xor client-key client-signature))
+         (server-key (hmac 'sha256 salted "Server Key"))
+         (server-signature (hmac 'sha256 server-key auth-message)))
+    (cons (string-append without-proof ",p=" (scram-base64-encode proof))
+          (scram-base64-encode server-signature))))
+
+(define (scram-verify-server-final msg expected)
+  (let ((attrs (parse-attributes msg)))
+    (cond ((assoc "e" attrs) (error "scram: server rejected authentication" (cdr (assoc "e" attrs))))
+          ((not (crypto-equal? (attr attrs "v") expected))
+           (error "scram: server signature mismatch"))
+          (else #t))))

@@ -1,0 +1,143 @@
+; client state machine against a scripted backend (no server needed).
+(require "std/bytes" all:)
+(require "aura-pg/wire" all:)
+(require "aura-pg/client" all:)
+(require "aura-pg/pool" all:)
+
+(define (msg type body) (pg-message type body))
+(define (ready s) (msg #\Z (list (char->integer s))))
+(define (cstr s) (pg-cstring s))
+(define (rowdesc cols)               ; cols: list of (name . oid)
+  (msg #\T (append (pg-int16 (length cols))
+                   (apply append (map (lambda (c) (append (cstr (car c)) (pg-int32 0) (pg-int16 0)
+                                                          (pg-int32 (cdr c)) (pg-int16 -1) (pg-int32 -1) (pg-int16 0)))
+                                      cols)))))
+(define (datarow vals)               ; vals: strings or 'null
+  (msg #\D (append (pg-int16 (length vals))
+                   (apply append (map (lambda (v) (if (eq? v 'null) (pg-int32 -1)
+                                                      (let ((b (bytes->list (string->bytes v))))
+                                                        (append (pg-int32 (length b)) b))))
+                                      vals)))))
+(define (complete tag) (msg #\C (cstr tag)))
+(define (errmsg code text)
+  (msg #\E (append (list (char->integer #\S)) (cstr "ERROR") (list (char->integer #\C)) (cstr code)
+                   (list (char->integer #\M)) (cstr text) (list 0))))
+(define (notify pid ch payload) (msg #\A (append (pg-int32 pid) (cstr ch) (cstr payload))))
+
+; A scripted transport: each recv returns the next chunk; sends are logged.
+(define (scripted chunks)
+  (let ((sent (list)) (left chunks))
+    (list (cons 'send (lambda (b) (set! sent (cons b sent))))
+          (cons 'recv (lambda (ms)
+                        (if (null? left) (if ms 'timeout #f)
+                            (let ((c (car left))) (set! left (cdr left)) c))))
+          (cons 'close (lambda () #t))
+          (cons 'sent (lambda () (reverse sent))))))
+(define (sent-types t)
+  (map (lambda (b) (if (= (bytes-ref b 0) 0) 'startup (integer->char (bytes-ref b 0))))
+       ((cdr (assq 'sent t)))))
+
+(define handshake
+  (bytes-append (msg #\R (pg-int32 0))
+                (msg #\S (append (cstr "server_version") (cstr "17.0")))
+                (msg #\K (append (pg-int32 4242) (pg-int32 1)))
+                (ready #\I)))
+
+; 1. trust auth, split across chunk boundaries
+(define t1 (scripted (list (bytes-slice handshake 0 3) (bytes-slice handshake 3 20)
+                           (bytes-slice handshake 20 (bytes-length handshake)))))
+(define c1 (pg-connect-transport t1 "u" "d" "pw"))
+(display (list (pg-parameter c1 "server_version") (pg-backend-pid c1) (pg-status c1))) (newline)
+
+; 2. cleartext password auth
+(define t2 (scripted (list (msg #\R (pg-int32 3)) handshake)))
+(define c2 (pg-connect-transport t2 "u" "d" "secret"))
+(display (sent-types t2)) (newline)
+(display (bytes->string (bytes-slice (cadr ((cdr (assq 'sent t2)))) 5 11))) (newline)
+
+; 3. md5 is refused, SASL without SCRAM-SHA-256 is refused
+(display (try (pg-connect-transport (scripted (list (msg #\R (append (pg-int32 5) (list 1 2 3 4))))) "u" "d" "p")
+              (catch (e) e))) (newline)
+(display (try (pg-connect-transport (scripted (list (msg #\R (append (pg-int32 10) (cstr "SCRAM-SHA-1") (list 0))))) "u" "d" "p")
+              (catch (e) "no supported SASL mechanism"))) (newline)
+
+; 4. simple query with two statements, NULL, notification in the middle
+(define t4 (scripted (list handshake
+                           (bytes-append (rowdesc (list (cons "id" 23) (cons "name" 25) (cons "ok" 16)))
+                                         (datarow (list "1" "a" "t"))
+                                         (notify 7 "jobs" "mid-query")
+                                         (datarow (list "2" 'null "f"))
+                                         (complete "SELECT 2")
+                                         (complete "UPDATE 3")
+                                         (ready #\I)))))
+(define c4 (pg-connect-transport t4 "u" "d" "p"))
+(define rs (pg-query c4 "SELECT ...; UPDATE ..."))
+(display (map pg-rows rs)) (newline)
+(display (map pg-tag rs)) (newline)
+(display (pg-columns (car rs))) (newline)
+(display (pg-row-alists (car rs))) (newline)
+(display (map (lambda (n) (cdr (assq 'payload n))) (pg-take-notifications c4))) (newline)
+
+; 5. extended query sends Parse/Bind/Describe/Execute/Sync in one write
+(define t5 (scripted (list handshake
+                           (bytes-append (msg #\1 (list)) (msg #\2 (list))
+                                         (rowdesc (list (cons "n" 20)))
+                                         (datarow (list "42")) (complete "SELECT 1") (ready #\I)))))
+(define c5 (pg-connect-transport t5 "u" "d" "p"))
+(define r5 (pg-execute c5 "SELECT $1::int8" (list 42)))
+(display (pg-rows r5)) (newline)
+(display (map (lambda (b) (bytes->list (bytes-slice b 0 1))) (cdr ((cdr (assq 'sent t5)))))) (newline)
+
+; 6. an error drains to ReadyForQuery, raises, and leaves the connection usable
+(define t6 (scripted (list handshake
+                           (bytes-append (errmsg "42P01" "relation \"t\" does not exist") (ready #\I))
+                           (bytes-append (rowdesc (list (cons "x" 23))) (datarow (list "5")) (complete "SELECT 1") (ready #\I)))))
+(define c6 (pg-connect-transport t6 "u" "d" "p"))
+(display (try (pg-query c6 "SELECT * FROM t") (catch (e) e))) (newline)
+(display (cdr (assq 'code (pg-last-error c6)))) (newline)
+(display (pg-rows (car (pg-query c6 "SELECT 5")))) (newline)
+
+; 7. transaction: commit path and rollback path
+(define t7 (scripted (list handshake
+                           (bytes-append (complete "BEGIN") (ready #\T))
+                           (bytes-append (complete "INSERT 0 1") (ready #\T))
+                           (bytes-append (complete "COMMIT") (ready #\I))
+                           (bytes-append (complete "BEGIN") (ready #\T))
+                           (bytes-append (complete "ROLLBACK") (ready #\I)))))
+(define c7 (pg-connect-transport t7 "u" "d" "p"))
+(display (pg-transaction c7 (lambda () (pg-tag (car (pg-query c7 "INSERT ...")))))) (newline)
+(display (try (pg-transaction c7 (lambda () (error "boom" 1))) (catch (e) e))) (newline)
+(display (pg-status c7)) (newline)
+
+; 8. LISTEN/NOTIFY waiting: queued first, then the wire, then timeout → #f
+(define t8 (scripted (list handshake
+                           (bytes-append (complete "LISTEN") (ready #\I))
+                           (notify 9 "jobs" "one")
+                           (bytes-append (notify 9 "jobs" "two") (notify 9 "jobs" "three")))))
+(define c8 (pg-connect-transport t8 "u" "d" "p"))
+(pg-listen c8 "jobs")
+(display (cdr (assq 'payload (pg-wait-notification c8 100)))) (newline)
+(display (cdr (assq 'payload (pg-wait-notification c8 100)))) (newline)
+(display (cdr (assq 'payload (pg-wait-notification c8 100)))) (newline)
+(display (pg-wait-notification c8 100)) (newline)
+
+; 9. server closes the connection
+(display (try (pg-query (pg-connect-transport (scripted (list handshake)) "u" "d" "p") "SELECT 1")
+              (catch (e) e))) (newline)
+
+; 10. pool over scripted connections
+(define opened 0)
+(define pool (pg-pool-open 2 (lambda () (set! opened (+ opened 1))
+                                (pg-connect-transport (scripted (list handshake)) "u" "d" "p")) 50))
+(define a (pg-pool-acquire pool))
+(pg-pool-release pool a)
+(define b (pg-pool-acquire pool))
+(display (list opened (eq? (pg-lease-conn a) (pg-lease-conn b)))) (newline)
+(define b2 (pg-pool-acquire pool))
+(display (try (pg-pool-acquire pool) (catch (e) e))) (newline)
+(display (try (pg-with-connection pool (lambda (k) 1)) (catch (e) e))) (newline)
+(pg-pool-release pool b)
+(display (pg-with-connection pool (lambda (k) (pg-backend-pid k)))) (newline)
+(display (pg-pool-stats pool)) (newline)
+(pg-pool-close pool)
+(display (try (pg-pool-acquire pool) (catch (e) e))) (newline)

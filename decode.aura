@@ -1,0 +1,205 @@
+; aura-pg/decode — text-format column decoding by type OID (#5705)
+;
+;   (pg-decode-text oid bytes-or-null) → Aura value
+;   (pg-decode-row fields columns)     → list of (name . value)
+;
+;   bool → #t/#f; int2/int4/int8/oid → integer; float4/float8 → float;
+;   bytea → bytes; float4[]/float8[]/int4[]/int8[] → vector of numbers;
+;   text, varchar, numeric, json, timestamp, date, uuid and the rest → string;
+;   SQL NULL → 'null.
+;
+;   (pg-decode-binary oid bytes-or-null) → Aura value (binary result format)
+;   bool, int2/int4/int8/oid, float4/float8, text/varchar/name/bpchar/json,
+;   jsonb, bytea, date ("YYYY-MM-DD"), timestamp ("YYYY-MM-DD HH:MM:SS[.ffffff]",
+;   same as the text output), timestamptz (UTC, "...+00"), uuid, and
+;   one-dimensional int4[]/int8[]/float4[]/float8[] (pgvector: cast the
+;   column to float4[]). Any other type raises
+;   "pg: binary decode unsupported for type oid N" instead of dropping it.
+;   (pg-binary-oid? oid) → #t when pg-decode-binary handles oid.
+;
+; This is the pure-Aura fallback. The optional native aura_pg_ext
+; (binary DataRow batch decode) is not shipped yet.
+
+(require "std/bytes" all:)
+(require "std/crypto" all:)
+(require "std/string" all:)
+(require "std/bitwise" all:)
+
+(export pg-decode-text pg-decode-row pg-oid pg-decode-binary pg-binary-oid?)
+
+(define pg-oid
+  (list (cons 'bool 16) (cons 'bytea 17) (cons 'int8 20) (cons 'int2 21)
+        (cons 'int4 23) (cons 'text 25) (cons 'oid 26) (cons 'json 114)
+        (cons 'float4 700) (cons 'float8 701) (cons 'int4-array 1007)
+        (cons 'int8-array 1016) (cons 'float4-array 1021) (cons 'float8-array 1022)
+        (cons 'varchar 1043) (cons 'timestamp 1114) (cons 'timestamptz 1184)
+        (cons 'numeric 1700) (cons 'uuid 2950) (cons 'jsonb 3802)))
+
+(define (number-or-error s)
+  (let ((n (string->number s)))
+    (if n n (error "pg: bad numeric text" s))))
+
+(define (float-text s)
+  (cond ((string=? s "NaN") (/ 0.0 0.0))
+        ((string=? s "Infinity") (/ 1.0 0.0))
+        ((string=? s "-Infinity") (/ -1.0 0.0))
+        (else (exact->inexact (number-or-error s)))))
+
+; "{1,2.5,NULL}" → #(1 2.5 null); one-dimensional arrays only
+(define (decode-array s element)
+  (let ((n (string-length s)))
+    (if (or (< n 2) (not (char=? (string-ref s 0) #\{)) (not (char=? (string-ref s (- n 1)) #\})))
+        (error "pg: bad array text" s)
+        (let ((inner (substring s 1 (- n 1))))
+          (if (string=? inner "")
+              (vector)
+              (list->vector
+               (map (lambda (item) (if (string=? item "NULL") 'null (element item)))
+                    (string-split inner ","))))))))
+
+(define (decode-bytea s)
+  (if (string-prefix? s "\\x")
+      (hex->bytes (substring s 2 (string-length s)))
+      (error "pg: bytea must use bytea_output = hex" s)))
+
+(define (pg-decode-text oid raw)
+  (if (eq? raw 'null)
+      'null
+      (let ((s (if (bytes? raw) (bytes->string raw) raw)))
+        (cond ((= oid 16) (string=? s "t"))
+              ((or (= oid 20) (= oid 21) (= oid 23) (= oid 26)) (number-or-error s))
+              ((or (= oid 700) (= oid 701)) (float-text s))
+              ((= oid 17) (decode-bytea s))
+              ((or (= oid 1021) (= oid 1022)) (decode-array s float-text))
+              ((or (= oid 1007) (= oid 1016)) (decode-array s number-or-error))
+              (else s)))))
+
+(define (pg-decode-row fields columns)
+  (map (lambda (f c)
+         (cons (cdr (assq 'name f)) (pg-decode-text (cdr (assq 'type-oid f)) c)))
+       fields columns))
+
+; ── binary format ───────────────────────────────────────────────────
+
+(define (u8 b i) (bytes-ref b i))
+(define (u16 b i) (+ (* 256 (u8 b i)) (u8 b (+ i 1))))
+(define (u32 b i) (+ (* 65536 (u16 b i)) (u16 b (+ i 2))))
+(define (s16 b i) (let ((v (u16 b i))) (if (>= v 32768) (- v 65536) v)))
+(define (s32 b i) (let ((v (u32 b i))) (if (>= v 2147483648) (- v 4294967296) v)))
+; int8: exact while it fits Aura's fixnum range, a float beyond that
+(define (s64 b i)
+  (let ((hi (s32 b i)) (lo (u32 b (+ i 4))))
+    (if (and (>= hi -536870912) (< hi 536870912))
+        (+ (* hi 4294967296) lo)
+        (+ (* (exact->inexact hi) 4294967296.0) lo))))
+
+(define (pow2 n)                       ; 2.0^n, also for subnormal exponents
+  (if (< n -1000) (* (expt 2.0 -1000) (expt 2.0 (+ n 1000))) (expt 2.0 n)))
+
+(define (ieee sign exp mant mant-bits bias max-exp)
+  (let ((mag (cond ((= exp max-exp) (if (= mant 0) (/ 1.0 0.0) (/ 0.0 0.0)))
+                   ((= exp 0) (* (exact->inexact mant) (pow2 (- 1 bias mant-bits))))
+                   (else (* (exact->inexact (+ (expt 2 mant-bits) mant)) (pow2 (- exp bias mant-bits)))))))
+    (if (= sign 1) (- 0.0 mag) mag)))
+
+(define (f32 b i)
+  (let ((w (u32 b i)))
+    (ieee (arithmetic-shift w -31) (bitwise-and (arithmetic-shift w -23) 255)
+          (bitwise-and w 8388607) 23 127 255)))
+
+(define (f64 b i)
+  (let ((hi (u32 b i)) (lo (u32 b (+ i 4))))
+    (ieee (arithmetic-shift hi -31) (bitwise-and (arithmetic-shift hi -20) 2047)
+          (+ (* (bitwise-and hi 1048575) 4294967296) lo) 52 1023 2047)))
+
+(define (pad2 n) (if (< n 10) (string-append "0" (number->string n)) (number->string n)))
+(define (pad n width)
+  (let ((s (number->string n)))
+    (if (< (string-length s) width) (pad (string-append "0" s) width) s)))
+(define (pad-str s width) (if (< (string-length s) width) (pad-str (string-append "0" s) width) s))
+
+; days since 1970-01-01 → (y m d), Howard Hinnant's civil_from_days
+(define (civil days)
+  (let* ((z (+ days 719468))
+         (era (quotient (if (>= z 0) z (- z 146096)) 146097))
+         (doe (- z (* era 146097)))
+         (yoe (quotient (- doe (quotient doe 1460) (- (quotient doe 36524)) (quotient doe 146096)) 365))
+         (doy (- doe (- (+ (* 365 yoe) (quotient yoe 4)) (quotient yoe 100))))
+         (mp (quotient (+ (* 5 doy) 2) 153))
+         (d (+ (- doy (quotient (+ (* 153 mp) 2) 5)) 1))
+         (m (if (< mp 10) (+ mp 3) (- mp 9)))
+         (y (+ (* era 400) yoe (if (<= m 2) 1 0))))
+    (list y m d)))
+
+(define pg-epoch-days 10957)           ; 2000-01-01 - 1970-01-01
+
+(define (date-text days-since-2000)
+  (let ((ymd (civil (+ days-since-2000 pg-epoch-days))))
+    (string-append (pad (car ymd) 4) "-" (pad2 (cadr ymd)) "-" (pad2 (caddr ymd)))))
+
+(define (floor-div a b) (let ((q (quotient a b))) (if (and (< (remainder a b) 0)) (- q 1) q)))
+
+(define (timestamp-text us)
+  (let* ((day-us 86400000000)
+         (days (floor-div us day-us))
+         (rest (- us (* days day-us)))
+         (secs (quotient rest 1000000))
+         (frac (remainder rest 1000000))
+         (hms (string-append (pad2 (quotient secs 3600)) ":" (pad2 (quotient (remainder secs 3600) 60))
+                             ":" (pad2 (remainder secs 60)))))
+    (string-append (date-text days) " " hms
+                   (if (= frac 0) ""
+                       (string-append "." (trim-zeros (pad frac 6)))))))
+
+(define (trim-zeros s)
+  (if (and (> (string-length s) 1) (char=? (string-ref s (- (string-length s) 1)) #\0))
+      (trim-zeros (substring s 0 (- (string-length s) 1)))
+      s))
+
+(define hex-digits "0123456789abcdef")
+(define (hex-byte n) (list->string (list (string-ref hex-digits (quotient n 16)) (string-ref hex-digits (remainder n 16)))))
+(define (uuid-text b)
+  (let loop ((i 0) (acc ""))
+    (if (= i 16) acc
+        (loop (+ i 1) (string-append acc (if (memv i (list 4 6 8 10)) "-" "") (hex-byte (u8 b i)))))))
+
+(define (decode-binary-array b element)
+  (let ((ndim (s32 b 0)))
+    (cond ((= ndim 0) (vector))
+          ((> ndim 1) (error "pg: binary decode supports one-dimensional arrays only"))
+          (else
+           (let ((n (s32 b 12)))
+             (let loop ((k 0) (off 20) (acc (list)))
+               (if (= k n)
+                   (list->vector (reverse acc))
+                   (let ((len (s32 b off)))
+                     (if (< len 0)
+                         (loop (+ k 1) (+ off 4) (cons 'null acc))
+                         (loop (+ k 1) (+ off 4 len) (cons (element b (+ off 4)) acc)))))))))))
+
+(define binary-oids (list 16 17 19 20 21 23 25 26 114 700 701 1007 1016 1021 1022 1042 1043 1082 1114 1184 2950 3802))
+(define (pg-binary-oid? oid) (if (memv oid binary-oids) #t #f))
+
+(define (pg-decode-binary oid raw)
+  (if (eq? raw 'null)
+      'null
+      (let ((b raw))
+        (cond ((= oid 16) (not (= (u8 b 0) 0)))
+              ((= oid 21) (s16 b 0))
+              ((or (= oid 23) (= oid 26)) (if (= oid 26) (u32 b 0) (s32 b 0)))
+              ((= oid 20) (s64 b 0))
+              ((= oid 700) (f32 b 0))
+              ((= oid 701) (f64 b 0))
+              ((memv oid (list 25 1043 19 1042 114)) (bytes->string b))
+              ((= oid 3802) (bytes->string (bytes-slice b 1 (bytes-length b))))
+              ((= oid 17) b)
+              ((= oid 1082) (date-text (s32 b 0)))
+              ((= oid 1114) (timestamp-text (s64 b 0)))
+              ((= oid 1184) (string-append (timestamp-text (s64 b 0)) "+00"))
+              ((= oid 2950) (uuid-text b))
+              ((= oid 1007) (decode-binary-array b s32))
+              ((= oid 1016) (decode-binary-array b s64))
+              ((= oid 1021) (decode-binary-array b f32))
+              ((= oid 1022) (decode-binary-array b f64))
+              (else (error (string-append "pg: binary decode unsupported for type oid "
+                                          (number->string oid))))))))

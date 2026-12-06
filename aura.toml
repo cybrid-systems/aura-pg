@@ -1,16 +1,10 @@
-# 草案：字段含义见 https://github.com/cybrid-systems/aura/issues/5694
-# 初始化阶段，包尚未实现，请勿当作可安装版本。
-
 [package]
 name = "aura-pg"
-version = "0.0.0"
+version = "0.1.0"
 aura = ">=0.3.9"
 license = "Apache-2.0"
 capabilities = ["network"]
-exports = ["aura-pg", "aura-pg/pool"]
+exports = ["aura-pg/client", "aura-pg/pool", "aura-pg/wire", "aura-pg/scram", "aura-pg/decode"]
 
-# 可选：DataRow / pgvector / COPY 批量解码扩展（#5705）。
-# 初始化阶段不启用。启用后还须在应用的 aura.toml 里写 [allow-native]。
-# [native]
-# abi = 1
-# targets = ["linux-x86_64-gnu", "linux-arm64-gnu"]
+# 可选的 DataRow 批量解码原生扩展（aura#5705）尚未提供；启用后应用还须在
+# 自己的 aura.toml 里写 [allow-native]。
