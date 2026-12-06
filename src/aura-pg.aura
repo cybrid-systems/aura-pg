@@ -1,6 +1,0 @@
-; aura-pg — PostgreSQL 客户端
-; 初始化阶段，尚未实现。规范：https://github.com/cybrid-systems/aura/issues/5705
-;
-; 计划导出：connect、query、prepare、listen 等；连接池见 aura-pg/pool。
-
-(export)

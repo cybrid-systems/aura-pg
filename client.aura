@@ -1,0 +1,333 @@
+; aura-pg/client — PostgreSQL connections and queries (#5705)
+;
+; A connection runs the wire v3 state machine over a transport. The TCP
+; transport uses std/socket, whose recv parks the calling fiber (#5727),
+; so many connections can live on fibers without a thread each.
+;
+;   (pg-connect host port user database password [timeout-ms]) → conn
+;   (pg-connect-transport transport user database password)     → conn
+;   (pg-query conn sql)            → list of results (simple query; may hold
+;                                    several statements)
+;   (pg-execute conn sql params ['binary]) → one result (Parse/Bind/Describe/
+;                                    Execute/Sync; parameters $1, $2, ... are sent as
+;                                    text; 'binary asks for binary columns, decoded by
+;                                    pg-decode-binary, which raises on a type it does
+;                                    not know)
+;   (pg-rows result) (pg-columns result) (pg-tag result) (pg-row-alists result)
+;   (pg-transaction conn thunk)    → BEGIN; thunk; COMMIT (ROLLBACK and re-raise
+;                                    on error)
+;   (pg-listen conn channel) (pg-unlisten conn channel) (pg-notify conn channel payload)
+;   (pg-wait-notification conn timeout-ms) → notification alist | #f
+;   (pg-take-notifications conn)   → queued notifications, oldest first
+;   (pg-parameter conn name)       → server parameter (e.g. "server_version") | #f
+;   (pg-backend-pid conn) (pg-status conn) (pg-last-error conn) (pg-close conn) (pg-closed? conn)
+;
+; A server error raises "pg: <severity> <sqlstate>: <message>" after the
+; connection is back at ReadyForQuery, so the connection stays usable;
+; (pg-last-error conn) keeps the full ErrorResponse fields.
+;
+; A transport is an alist of three procedures:
+;   send  (bytes) → anything; raises on failure
+;   recv  (timeout-ms) → bytes | 'timeout | #f (closed)
+;   close () → anything
+; Tests drive the state machine with a scripted transport; see tests/.
+
+(require "std/bytes" all:)
+(require "std/socket" all:)
+(require "std/string" all:)
+(require "aura-pg/wire" all:)
+(require "aura-pg/scram" all:)
+(require "aura-pg/decode" all:)
+
+(export pg-connect pg-connect-transport pg-tcp-transport
+        pg-query pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
+        pg-transaction pg-listen pg-unlisten pg-notify
+        pg-wait-notification pg-take-notifications
+        pg-parameter pg-backend-pid pg-status pg-last-error pg-close pg-closed?
+        pg-quote-ident pg-error-message)
+
+(define default-timeout-ms 30000)
+
+; aura#5839: the interpreter does not root a catch-bound error string while
+; the catch body allocates. Copy it into a let binding before cleanup.
+(define (keep-error e) (if (string? e) (string-append e "") e))
+
+; ── TCP transport ───────────────────────────────────────────────────
+
+(define (send-all sock b off)
+  (when (< off (bytes-length b))
+    (let ((n (tcp-send-bytes sock b off)))
+      (if (and (integer? n) (> n 0))
+          (send-all sock b (+ off n))
+          (error "pg: socket send failed")))))
+
+(define (pg-tcp-transport host port timeout-ms)
+  (let ((sock (tcp-connect host port)))
+    (if (not (integer? sock))
+        (error (string-append "pg: cannot connect to " host ":" (number->string port)))
+        (list (cons 'send (lambda (b) (send-all sock b 0)))
+              (cons 'recv (lambda (ms)
+                            (let ((r (tcp-recv-bytes-timeout sock 65536 (if ms ms timeout-ms))))
+                              (cond ((and (bytes? r) (> (bytes-length r) 0)) r)
+                                    ((eq? r 'timeout) 'timeout)
+                                    (else #f)))))
+              (cons 'close (lambda () (tcp-close sock)))))))
+
+; ── connection state ────────────────────────────────────────────────
+; The connection is a closure over its state; every operation goes
+; through (conn 'op args...).
+
+(define (make-connection transport)
+  (let ((send (cdr (assq 'send transport)))
+        (recv (cdr (assq 'recv transport)))
+        (close (cdr (assq 'close transport)))
+        (buf (make-bytes 0 0))
+        (off 0)
+        (params (list))
+        (pid #f)
+        (status "I")
+        (notes (list))          ; newest first
+        (last-error #f)
+        (closed #f))
+    (define (fill! ms)
+      (let ((chunk (recv ms)))
+        (cond ((bytes? chunk)
+               (set! buf (bytes-append (bytes-slice buf off (bytes-length buf)) chunk))
+               (set! off 0)
+               #t)
+              ((eq? chunk 'timeout) 'timeout)
+              (else (set! closed #t) (error "pg: server closed the connection")))))
+    ; next backend message; asynchronous messages are absorbed here.
+    ; ms: #f waits for the transport default and raises on timeout.
+    ; stop-on-notify: return a notification instead of only queueing it.
+    (define (next ms stop-on-notify)
+      (let ((m (pg-split-message buf off)))
+        (if (not m)
+            (let ((r (fill! ms)))
+              (cond ((eq? r 'timeout)
+                     (if ms 'timeout (error "pg: timed out waiting for the server")))
+                    (else (next ms stop-on-notify))))
+            (begin
+              (set! off (caddr m))
+              (let* ((msg (pg-decode-message (car m) (cadr m)))
+                     (type (cdr (assq 'type msg))))
+                (cond ((eq? type 'parameter-status)
+                       (set! params (cons (cons (pg-field msg 'name) (pg-field msg 'value)) params))
+                       (next ms stop-on-notify))
+                      ((eq? type 'notice) (next ms stop-on-notify))
+                      ((eq? type 'notification)
+                       (if stop-on-notify
+                           msg
+                           (begin (set! notes (cons msg notes)) (next ms stop-on-notify))))
+                      ((eq? type 'ready) (set! status (pg-field msg 'status)) msg)
+                      ((eq? type 'backend-key) (set! pid (pg-field msg 'pid)) msg)
+                      (else msg)))))))
+    (lambda (op . args)
+      (cond ((eq? op 'send)
+             (if closed (error "pg: connection is closed") (send (car args))))
+            ((eq? op 'next) (next (if (pair? args) (car args) #f)
+                                  (and (pair? args) (pair? (cdr args)) (cadr args))))
+            ((eq? op 'param)
+             (let ((hit (assoc (car args) params))) (if hit (cdr hit) #f)))
+            ((eq? op 'pid) pid)
+            ((eq? op 'status) status)
+            ((eq? op 'take-notes) (let ((n (reverse notes))) (set! notes (list)) n))
+            ((eq? op 'pop-note)
+             (if (null? notes)
+                 #f
+                 (let ((oldest (car (reverse notes))))
+                   (set! notes (reverse (cdr (reverse notes))))
+                   oldest)))
+            ((eq? op 'set-error) (set! last-error (car args)))
+            ((eq? op 'last-error) last-error)
+            ((eq? op 'closed?) closed)
+            ((eq? op 'close)
+             (unless closed
+               (set! closed #t)
+               (try (send (pg-terminate-message)) (catch (e) #f))
+               (close)))
+            (else (error "pg: unknown connection operation" op))))))
+
+; ── errors ──────────────────────────────────────────────────────────
+
+(define (pg-error-message fields)
+  (string-append "pg: " (pg-field fields 'severity "ERROR") " "
+                 (pg-field fields 'code "?????") ": "
+                 (pg-field fields 'message "")))
+
+(define (mtype msg) (cdr (assq 'type msg)))
+
+; drain to ReadyForQuery after an error, then raise it
+(define (fail-after-ready conn err)
+  (conn 'set-error err)
+  (let loop ()
+    (unless (eq? (mtype (conn 'next)) 'ready) (loop)))
+  (error (pg-error-message err)))
+
+; ── startup and authentication ──────────────────────────────────────
+
+(define (authenticate conn user password)
+  (let ((m (conn 'next)))
+    (let ((t (mtype m)))
+      (cond
+       ((eq? t 'auth-ok) (await-ready conn))
+       ((eq? t 'auth-cleartext)
+        (conn 'send (pg-password-message password))
+        (authenticate conn user password))
+       ((eq? t 'auth-sasl)
+        (if (not (member "SCRAM-SHA-256" (pg-field m 'mechanisms)))
+            (error "pg: server offers no supported SASL mechanism" (pg-field m 'mechanisms))
+            (begin (scram-exchange conn user password) (authenticate conn user password))))
+       ((eq? t 'auth-md5)
+        (error "pg: md5 authentication is not supported; use scram-sha-256"))
+       ((eq? t 'error) (conn 'set-error m) (error (pg-error-message m)))
+       (else (error "pg: unexpected message during authentication" t))))))
+
+(define (scram-exchange conn user password)
+  (let* ((nonce (scram-nonce))
+         (bare (scram-client-first user nonce)))
+    (conn 'send (pg-sasl-initial-response "SCRAM-SHA-256" (scram-client-first-message bare)))
+    (let ((m (expect conn 'auth-sasl-continue)))
+      (let ((final (scram-client-final password bare (pg-field m 'data) nonce)))
+        (conn 'send (pg-sasl-response (car final)))
+        (scram-verify-server-final (pg-field (expect conn 'auth-sasl-final) 'data) (cdr final))))))
+
+(define (expect conn type)
+  (let ((m (conn 'next)))
+    (cond ((eq? (mtype m) type) m)
+          ((eq? (mtype m) 'error) (conn 'set-error m) (error (pg-error-message m)))
+          (else (error "pg: unexpected message" (mtype m) 'expected type)))))
+
+(define (await-ready conn)
+  (let ((m (conn 'next)))
+    (let ((t (mtype m)))
+      (cond ((eq? t 'ready) conn)
+            ((eq? t 'backend-key) (await-ready conn))
+            ((eq? t 'error) (conn 'set-error m) (error (pg-error-message m)))
+            (else (await-ready conn))))))
+
+(define (pg-connect-transport transport user database password)
+  (let ((conn (make-connection transport)))
+    (try
+     (begin
+       (conn 'send (pg-startup-message
+                    (list (cons "user" user) (cons "database" database)
+                          (cons "client_encoding" "UTF8")
+                          (cons "application_name" "aura-pg"))))
+       (authenticate conn user password))
+     (catch (e) (let ((err (keep-error e))) (conn 'close) (raise err))))))
+
+(define (pg-connect host port user database password . opts)
+  (pg-connect-transport
+   (pg-tcp-transport host port (if (pair? opts) (car opts) default-timeout-ms))
+   user database password))
+
+; ── results ─────────────────────────────────────────────────────────
+; A result is an alist: fields (RowDescription), columns (names),
+; rows (decoded values, one list per row) and tag (CommandComplete).
+
+(define (make-result fields rows tag)
+  (list (cons 'fields fields)
+        (cons 'columns (map (lambda (f) (pg-field f 'name)) fields))
+        (cons 'rows rows)
+        (cons 'tag tag)))
+
+(define (pg-fields r) (pg-field r 'fields))
+(define (pg-columns r) (pg-field r 'columns))
+(define (pg-rows r) (pg-field r 'rows))
+(define (pg-tag r) (pg-field r 'tag))
+(define (pg-row-alists r)
+  (map (lambda (row) (map cons (pg-columns r) row)) (pg-rows r)))
+
+(define (decode-row fields columns)
+  (map (lambda (f c)
+         (if (= (pg-field f 'format) 1)
+             (pg-decode-binary (pg-field f 'type-oid) c)
+             (pg-decode-text (pg-field f 'type-oid) c)))
+       fields columns))
+
+; Collect results until ReadyForQuery. rows are gathered newest first.
+(define (collect conn)
+  (let loop ((fields (list)) (rows (list)) (results (list)) (err #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond
+       ((eq? t 'ready)
+        (cond ((string? err) (error err))      ; a decode error on our side
+              (err (conn 'set-error err) (error (pg-error-message err)))
+              (else (reverse results))))
+       ((eq? t 'error) (loop (list) (list) results (if (string? err) err m)))
+       ((eq? t 'row-description) (loop (pg-field m 'fields) (list) results err))
+       ((eq? t 'data-row)
+        ; a value we cannot decode must not leave the rest of the reply
+        ; unread: keep draining to ReadyForQuery, then raise
+        (if err
+            (loop fields rows results err)
+            (let* ((failed #f)
+                   (row (try (decode-row fields (pg-field m 'columns))
+                             (catch (e) (set! failed (keep-error e)) #f))))
+              (if failed
+                  (loop fields rows results failed)
+                  (loop fields (cons row rows) results err)))))
+       ((eq? t 'command-complete)
+        (loop (list) (list) (cons (make-result fields (reverse rows) (pg-field m 'tag)) results) err))
+       ((eq? t 'empty-query)
+        (loop (list) (list) (cons (make-result (list) (list) "") results) err))
+       (else (loop fields rows results err))))))   ; parse/bind-complete, no-data, ...
+
+(define (pg-query conn sql)
+  (conn 'send (pg-query-message sql))
+  (collect conn))
+
+(define (pg-execute conn sql params . opts)
+  (conn 'send (bytes-append (pg-parse-message "" sql (list))
+                            (pg-bind-message "" "" params
+                                             (if (and (pair? opts) (eq? (car opts) 'binary)) 1 0))
+                            (pg-describe-message 'portal "")
+                            (pg-execute-message "" 0)
+                            (pg-sync-message)))
+  (let ((results (collect conn)))
+    (if (null? results) (make-result (list) (list) "") (car results))))
+
+; ── transactions ────────────────────────────────────────────────────
+
+(define (pg-transaction conn thunk)
+  (pg-query conn "BEGIN")
+  (try
+   (let ((v (thunk)))
+     (pg-query conn "COMMIT")
+     v)
+   (catch (e)
+     (let ((err (keep-error e)))
+       (unless (conn 'closed?) (pg-query conn "ROLLBACK"))
+       (raise err)))))
+
+; ── LISTEN / NOTIFY ─────────────────────────────────────────────────
+
+(define (pg-quote-ident s)
+  (string-append "\"" (string-replace s "\"" "\"\"") "\""))
+
+(define (pg-listen conn channel) (pg-query conn (string-append "LISTEN " (pg-quote-ident channel))))
+(define (pg-unlisten conn channel) (pg-query conn (string-append "UNLISTEN " (pg-quote-ident channel))))
+(define (pg-notify conn channel payload)
+  (pg-execute conn "SELECT pg_notify($1, $2)" (list channel payload)))
+
+(define (pg-take-notifications conn) (conn 'take-notes))
+
+; Waits on an idle connection. Queued notifications come first.
+(define (pg-wait-notification conn timeout-ms)
+  (let ((queued (conn 'pop-note)))
+    (if queued
+        queued
+        (let ((m (conn 'next timeout-ms #t)))
+          (cond ((eq? m 'timeout) #f)
+                ((eq? (mtype m) 'notification) m)
+                (else (pg-wait-notification conn timeout-ms)))))))
+
+; ── accessors ───────────────────────────────────────────────────────
+
+(define (pg-parameter conn name) (conn 'param name))
+(define (pg-backend-pid conn) (conn 'pid))
+(define (pg-status conn) (conn 'status))     ; "I" idle, "T" in transaction, "E" failed
+(define (pg-last-error conn) (conn 'last-error))
+(define (pg-close conn) (conn 'close))
+(define (pg-closed? conn) (conn 'closed?))

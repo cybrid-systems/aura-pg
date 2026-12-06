@@ -1,0 +1,277 @@
+; aura-pg/wire — PostgreSQL frontend/backend protocol v3 codec (#5705)
+;
+; Pure Aura, no libpq. Outgoing messages are built as bytes; incoming
+; bytes are split into messages and decoded into association lists.
+;
+;   (pg-startup-message params)          params: (("user" . "u") ("database" . "d"))
+;   (pg-password-message password)
+;   (pg-sasl-initial-response mechanism data)   (pg-sasl-response data)
+;   (pg-query-message sql)
+;   (pg-parse-message name sql oids)     (pg-bind-message portal name params [result-format])
+;   (pg-describe-message kind name)      kind: 'statement | 'portal
+;   (pg-execute-message portal max-rows) (pg-sync-message) (pg-flush-message)
+;   (pg-close-message kind name)         (pg-terminate-message)
+;
+;   (pg-split-message buf offset)  → (type-char body next-offset) | #f (incomplete)
+;   (pg-decode-message type body)  → alist with 'type and the message fields
+;   (pg-field msg key [default])   → field value
+;
+; A bind parameter is a string, bytes, a number, #t/#f, or 'null; all are
+; sent in text format.
+
+(require "std/bytes" all:)
+(require "std/bitwise" all:)
+(require "std/string" all:)
+
+(export pg-u8-list->bytes pg-bytes->u8-list pg-int16 pg-int32 pg-cstring
+        pg-read-int16 pg-read-int32 pg-read-cstring
+        pg-message pg-startup-message pg-password-message
+        pg-sasl-initial-response pg-sasl-response pg-query-message
+        pg-parse-message pg-bind-message pg-describe-message
+        pg-execute-message pg-sync-message pg-flush-message
+        pg-close-message pg-terminate-message pg-param->text
+        pg-split-message pg-decode-message pg-field
+        pg-protocol-version)
+
+(define pg-protocol-version 196608)   ; 3.0
+
+; ── byte helpers ────────────────────────────────────────────────────
+
+(define (pg-u8-list->bytes lst)
+  (let ((out (make-bytes (length lst) 0)))
+    (let loop ((i 0) (l lst))
+      (if (null? l)
+          out
+          (begin (bytes-set! out i (car l)) (loop (+ i 1) (cdr l)))))))
+
+(define (pg-bytes->u8-list b) (bytes->list b))
+
+(define (pg-int16 n)
+  (list (bitwise-and (arithmetic-shift n -8) 255) (bitwise-and n 255)))
+
+(define (pg-int32 n)
+  (list (bitwise-and (arithmetic-shift n -24) 255)
+        (bitwise-and (arithmetic-shift n -16) 255)
+        (bitwise-and (arithmetic-shift n -8) 255)
+        (bitwise-and n 255)))
+
+(define (text->u8-list s)
+  (if (bytes? s) (bytes->list s) (bytes->list (string->bytes s))))
+
+(define (pg-cstring s) (append (text->u8-list s) (list 0)))
+
+(define (pg-read-int16 b off)
+  (let ((v (+ (* 256 (bytes-ref b off)) (bytes-ref b (+ off 1)))))
+    (if (>= v 32768) (- v 65536) v)))
+
+(define (pg-read-int32 b off)
+  (let ((v (+ (* 16777216 (bytes-ref b off))
+              (* 65536 (bytes-ref b (+ off 1)))
+              (* 256 (bytes-ref b (+ off 2)))
+              (bytes-ref b (+ off 3)))))
+    (if (>= v 2147483648) (- v 4294967296) v)))
+
+; → (string . next-offset)
+(define (pg-read-cstring b off)
+  (let ((n (bytes-length b)))
+    (let loop ((i off))
+      (cond ((>= i n) (error "pg: unterminated string in message"))
+            ((= (bytes-ref b i) 0)
+             (cons (bytes->string (bytes-slice b off i)) (+ i 1)))
+            (else (loop (+ i 1)))))))
+
+; ── frontend messages ───────────────────────────────────────────────
+
+(define (pg-message type body)
+  (pg-u8-list->bytes
+   (append (list (char->integer type)) (pg-int32 (+ 4 (length body))) body)))
+
+(define (pg-startup-message params)
+  (let ((body (append (pg-int32 pg-protocol-version)
+                      (apply append
+                             (map (lambda (kv) (append (pg-cstring (car kv)) (pg-cstring (cdr kv))))
+                                  params))
+                      (list 0))))
+    (pg-u8-list->bytes (append (pg-int32 (+ 4 (length body))) body))))
+
+(define (pg-password-message password) (pg-message #\p (pg-cstring password)))
+
+(define (pg-sasl-initial-response mechanism data)
+  (let ((d (text->u8-list data)))
+    (pg-message #\p (append (pg-cstring mechanism) (pg-int32 (length d)) d))))
+
+(define (pg-sasl-response data) (pg-message #\p (text->u8-list data)))
+
+(define (pg-query-message sql) (pg-message #\Q (pg-cstring sql)))
+
+(define (pg-parse-message name sql oids)
+  (pg-message #\P (append (pg-cstring name) (pg-cstring sql)
+                          (pg-int16 (length oids))
+                          (apply append (map pg-int32 oids)))))
+
+(define (pg-param->text v)
+  (cond ((eq? v 'null) 'null)
+        ((eq? v #t) "t")
+        ((eq? v #f) "f")
+        ((string? v) v)
+        ((bytes? v) v)
+        ((number? v) (number->string v))
+        (else (error "pg: unsupported parameter" v))))
+
+(define (param->u8-list v)
+  (let ((t (pg-param->text v)))
+    (if (eq? t 'null)
+        (pg-int32 -1)
+        (let ((d (text->u8-list t))) (append (pg-int32 (length d)) d)))))
+
+; result-format: 0 text (default) or 1 binary, applied to every column
+(define (pg-bind-message portal name params . result-format)
+  (pg-message #\B (append (pg-cstring portal) (pg-cstring name)
+                          (pg-int16 0)                 ; all parameters text
+                          (pg-int16 (length params))
+                          (apply append (map param->u8-list params))
+                          (if (and (pair? result-format) (= (car result-format) 1))
+                              (append (pg-int16 1) (pg-int16 1))
+                              (pg-int16 0)))))
+
+(define (kind-byte kind)
+  (cond ((eq? kind 'statement) (char->integer #\S))
+        ((eq? kind 'portal) (char->integer #\P))
+        (else (error "pg: describe/close kind must be 'statement or 'portal" kind))))
+
+(define (pg-describe-message kind name)
+  (pg-message #\D (cons (kind-byte kind) (pg-cstring name))))
+
+(define (pg-execute-message portal max-rows)
+  (pg-message #\E (append (pg-cstring portal) (pg-int32 max-rows))))
+
+(define (pg-sync-message) (pg-message #\S (list)))
+(define (pg-flush-message) (pg-message #\H (list)))
+(define (pg-terminate-message) (pg-message #\X (list)))
+(define (pg-close-message kind name)
+  (pg-message #\C (cons (kind-byte kind) (pg-cstring name))))
+
+; ── backend messages ────────────────────────────────────────────────
+
+(define (pg-split-message buf off)
+  (let ((avail (- (bytes-length buf) off)))
+    (if (< avail 5)
+        #f
+        (let ((len (pg-read-int32 buf (+ off 1))))
+          (cond ((< len 4) (error "pg: bad message length" len))
+                ((< avail (+ 1 len)) #f)
+                (else
+                 (list (integer->char (bytes-ref buf off))
+                       (bytes-slice buf (+ off 5) (+ off 1 len))
+                       (+ off 1 len))))))))
+
+(define (pg-field msg key . default)
+  (let ((hit (assq key msg)))
+    (cond (hit (cdr hit))
+          ((pair? default) (car default))
+          (else (error "pg: message has no field" key)))))
+
+(define (read-cstrings b off)
+  (if (or (>= off (bytes-length b)) (= (bytes-ref b off) 0))
+      (list)
+      (let ((s (pg-read-cstring b off)))
+        (cons (car s) (read-cstrings b (cdr s))))))
+
+(define (decode-auth body)
+  (let ((code (pg-read-int32 body 0)))
+    (cond ((= code 0) (list (cons 'type 'auth-ok)))
+          ((= code 3) (list (cons 'type 'auth-cleartext)))
+          ((= code 5) (list (cons 'type 'auth-md5) (cons 'salt (bytes-slice body 4 8))))
+          ((= code 10) (list (cons 'type 'auth-sasl) (cons 'mechanisms (read-cstrings body 4))))
+          ((= code 11) (list (cons 'type 'auth-sasl-continue)
+                             (cons 'data (bytes->string (bytes-slice body 4 (bytes-length body))))))
+          ((= code 12) (list (cons 'type 'auth-sasl-final)
+                             (cons 'data (bytes->string (bytes-slice body 4 (bytes-length body))))))
+          (else (list (cons 'type 'auth-unsupported) (cons 'code code))))))
+
+(define (decode-fields-list body off n acc)
+  (if (= n 0)
+      (reverse acc)
+      (let* ((name (pg-read-cstring body off))
+             (o (cdr name)))
+        (decode-fields-list
+         body (+ o 18) (- n 1)
+         (cons (list (cons 'name (car name))
+                     (cons 'table-oid (pg-read-int32 body o))
+                     (cons 'column (pg-read-int16 body (+ o 4)))
+                     (cons 'type-oid (pg-read-int32 body (+ o 6)))
+                     (cons 'type-size (pg-read-int16 body (+ o 10)))
+                     (cons 'type-modifier (pg-read-int32 body (+ o 12)))
+                     (cons 'format (pg-read-int16 body (+ o 16))))
+               acc)))))
+
+(define (decode-columns body off n acc)
+  (if (= n 0)
+      (reverse acc)
+      (let ((len (pg-read-int32 body off)))
+        (if (< len 0)
+            (decode-columns body (+ off 4) (- n 1) (cons 'null acc))
+            (decode-columns body (+ off 4 len) (- n 1)
+                            (cons (bytes-slice body (+ off 4) (+ off 4 len)) acc))))))
+
+(define (error-code->key c)
+  (cond ((= c (char->integer #\S)) 'severity)
+        ((= c (char->integer #\V)) 'severity-raw)
+        ((= c (char->integer #\C)) 'code)
+        ((= c (char->integer #\M)) 'message)
+        ((= c (char->integer #\D)) 'detail)
+        ((= c (char->integer #\H)) 'hint)
+        ((= c (char->integer #\P)) 'position)
+        ((= c (char->integer #\W)) 'where)
+        ((= c (char->integer #\s)) 'schema)
+        ((= c (char->integer #\t)) 'table)
+        ((= c (char->integer #\c)) 'column-name)
+        ((= c (char->integer #\n)) 'constraint)
+        (else 'other)))
+
+(define (decode-error-fields body off acc)
+  (if (or (>= off (bytes-length body)) (= (bytes-ref body off) 0))
+      (reverse acc)
+      (let ((s (pg-read-cstring body (+ off 1))))
+        (decode-error-fields body (cdr s)
+                             (cons (cons (error-code->key (bytes-ref body off)) (car s)) acc)))))
+
+(define (pg-decode-message type body)
+  (cond
+   ((char=? type #\R) (decode-auth body))
+   ((char=? type #\S)
+    (let* ((k (pg-read-cstring body 0)) (v (pg-read-cstring body (cdr k))))
+      (list (cons 'type 'parameter-status) (cons 'name (car k)) (cons 'value (car v)))))
+   ((char=? type #\K)
+    (list (cons 'type 'backend-key) (cons 'pid (pg-read-int32 body 0))
+          (cons 'secret (pg-read-int32 body 4))))
+   ((char=? type #\Z)
+    (list (cons 'type 'ready)
+          (cons 'status (list->string (list (integer->char (bytes-ref body 0)))))))
+   ((char=? type #\T)
+    (list (cons 'type 'row-description)
+          (cons 'fields (decode-fields-list body 2 (pg-read-int16 body 0) (list)))))
+   ((char=? type #\D)
+    (list (cons 'type 'data-row)
+          (cons 'columns (decode-columns body 2 (pg-read-int16 body 0) (list)))))
+   ((char=? type #\C)
+    (list (cons 'type 'command-complete) (cons 'tag (car (pg-read-cstring body 0)))))
+   ((char=? type #\E) (cons (cons 'type 'error) (decode-error-fields body 0 (list))))
+   ((char=? type #\N) (cons (cons 'type 'notice) (decode-error-fields body 0 (list))))
+   ((char=? type #\A)
+    (let* ((ch (pg-read-cstring body 4)) (pl (pg-read-cstring body (cdr ch))))
+      (list (cons 'type 'notification) (cons 'pid (pg-read-int32 body 0))
+            (cons 'channel (car ch)) (cons 'payload (car pl)))))
+   ((char=? type #\t)
+    (let ((n (pg-read-int16 body 0)))
+      (list (cons 'type 'parameter-description)
+            (cons 'oids (let loop ((i 0) (acc (list)))
+                          (if (= i n) (reverse acc)
+                              (loop (+ i 1) (cons (pg-read-int32 body (+ 2 (* 4 i))) acc))))))))
+   ((char=? type #\1) (list (cons 'type 'parse-complete)))
+   ((char=? type #\2) (list (cons 'type 'bind-complete)))
+   ((char=? type #\3) (list (cons 'type 'close-complete)))
+   ((char=? type #\n) (list (cons 'type 'no-data)))
+   ((char=? type #\I) (list (cons 'type 'empty-query)))
+   ((char=? type #\s) (list (cons 'type 'portal-suspended)))
+   (else (list (cons 'type 'unknown) (cons 'tag type) (cons 'body body)))))

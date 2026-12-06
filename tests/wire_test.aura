@@ -1,0 +1,50 @@
+(require "std/bytes" all:)
+(require "aura-pg/wire" all:)
+
+; frontend encodings (byte-exact)
+(display (bytes->list (pg-query-message "SELECT 1"))) (newline)
+(display (bytes->list (pg-startup-message (list (cons "user" "u") (cons "database" "d"))))) (newline)
+(display (bytes->list (pg-sync-message))) (newline)
+(display (bytes->list (pg-bind-message "" "" (list 42 'null "x" #t)))) (newline)
+(display (bytes->list (pg-parse-message "" "SELECT $1" (list 23)))) (newline)
+(display (bytes->list (pg-describe-message 'portal ""))) (newline)
+(display (bytes->list (pg-execute-message "" 0))) (newline)
+(display (pg-read-int32 (pg-u8-list->bytes (pg-int32 -1)) 0)) (newline)
+(display (pg-read-int16 (pg-u8-list->bytes (pg-int16 -2)) 0)) (newline)
+
+; backend decoding: a canned server stream
+(define (msg type body) (pg-message type body))
+(define stream
+  (bytes-append
+   (msg #\R (pg-int32 0))
+   (msg #\S (append (pg-cstring "server_version") (pg-cstring "17.0")))
+   (msg #\K (append (pg-int32 1234) (pg-int32 5678)))
+   (msg #\Z (list (char->integer #\I)))
+   (msg #\T (append (pg-int16 2)
+                    (pg-cstring "id") (pg-int32 0) (pg-int16 0) (pg-int32 23) (pg-int16 4) (pg-int32 -1) (pg-int16 0)
+                    (pg-cstring "name") (pg-int32 0) (pg-int16 0) (pg-int32 25) (pg-int16 -1) (pg-int32 -1) (pg-int16 0)))
+   (msg #\D (append (pg-int16 2) (pg-int32 1) (list (char->integer #\7)) (pg-int32 -1)))
+   (msg #\C (pg-cstring "SELECT 1"))
+   (msg #\E (append (list (char->integer #\S)) (pg-cstring "ERROR")
+                    (list (char->integer #\C)) (pg-cstring "42P01")
+                    (list (char->integer #\M)) (pg-cstring "relation \"t\" does not exist")
+                    (list 0)))
+   (msg #\A (append (pg-int32 99) (pg-cstring "jobs") (pg-cstring "hello")))
+   (msg #\R (append (pg-int32 10) (pg-cstring "SCRAM-SHA-256") (list 0)))))
+
+(define (walk off)
+  (let ((m (pg-split-message stream off)))
+    (when m
+      (let ((d (pg-decode-message (car m) (cadr m))))
+        (write (map (lambda (kv) (if (bytes? (cdr kv)) (cons (car kv) (bytes->string (cdr kv)))
+                                     (if (eq? (car kv) 'columns)
+                                         (cons 'columns (map (lambda (c) (if (bytes? c) (bytes->string c) c)) (cdr kv)))
+                                         kv)))
+                    d))
+        (newline)
+        (walk (caddr m))))))
+(walk 0)
+
+; incomplete input
+(display (pg-split-message (bytes-slice stream 0 3) 0)) (newline)
+(display (pg-split-message (bytes-slice stream 0 7) 0)) (newline)

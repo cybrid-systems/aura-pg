@@ -1,0 +1,26 @@
+; 10 000 rows × 8 columns through the pure-Aura path (#5705 acceptance).
+; Env as in integration_test.aura. Run: aura --grant network tests/bench_decode.aura
+(require "std/string" all:)
+(require "aura-pg/client" all:)
+
+(define (env k d) (let ((v (getenv k))) (if (and v (not (string=? v ""))) v d)))
+(define c (pg-connect (env "PGHOST" "127.0.0.1") (string->number (env "PGPORT" "5432"))
+                      (env "PGUSER" "postgres") (env "PGDATABASE" "postgres") (env "PGPASSWORD" "")))
+(define sql "SELECT i, i::int8 * 2, 'name-' || i, i * 0.5::float8, i % 2 = 0, timestamp '2026-01-01' + i * interval '1 second', '\\x0102'::bytea, ARRAY[i, 0.5]::float4[] FROM generate_series(1, 10000) i")
+
+(define (run fmt) (let* ((t0 (monotonic-ms)) (r (pg-execute c sql (list) fmt)) (t1 (monotonic-ms))) (cons (- t1 t0) r)))
+(define (bench fmt)
+  (run fmt)                             ; warm-up
+  (let loop ((k 0) (b 1000000000) (r #f))
+    (if (= k 3) (cons b r)
+        (let ((x (run fmt))) (loop (+ k 1) (min b (car x)) (cdr x))))))
+(pg-query c "SET TimeZone = 'UTC'")
+(for-each
+ (lambda (fmt)
+   (let* ((best (bench fmt)) (rows (pg-rows (cdr best))))
+     (display fmt) (display ": rows ") (display (length rows)) (display " cols ") (display (length (car rows)))
+     (display " best-of-3 ms ") (display (car best)) (newline)
+     (display "  last ") (write (list-ref rows 9999)) (newline)))
+ (list 'text 'binary))
+(display "native aura_pg_ext: not available (aura#5841)") (newline)
+(pg-close c)

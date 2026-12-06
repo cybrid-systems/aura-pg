@@ -1,0 +1,105 @@
+; aura-pg/pool — fixed-size connection pool (#5705)
+;
+;   (pg-pool-open size connect [wait-ms]) → pool
+;        connect: thunk returning a connection
+;        wait-ms: how long acquire waits on an exhausted pool (default 30000)
+;   (pg-with-connection pool proc)     proc receives a connection; it goes
+;                                      back to the pool afterwards
+;   (pg-pool-acquire pool) → lease     (pg-lease-conn lease) → connection
+;   (pg-pool-release pool lease)
+;   (pg-pool-stats pool)  → ((size . n) (open . n))
+;   (pg-pool-close pool)
+;
+; Fiber bodies can run at the same time on different threads, so the pool
+; does not share mutable lists between them. A buffered channel holds the
+; free slot numbers: taking a number is the right to use that slot, and
+; each slot's connection cell is only touched by the fiber holding it.
+; At most size connections exist, opened lazily. On an exhausted pool
+; acquire polls the channel and parks with fiber:sleep between polls
+; (a scheduler worker keeps running other fibers) until wait-ms passes,
+; then raises "pg: pool exhausted". A connection that comes back closed,
+; or not idle (inside or after a failed transaction), is closed and its
+; slot reopens lazily. A connection object itself is not for concurrent
+; use: one fiber at a time, which is what a lease gives.
+
+(require "aura-pg/client" all:)
+
+; aura#5839: the interpreter does not root a catch-bound error string while
+; the catch body allocates. Copy it into a let binding before cleanup.
+(define (keep-error e) (if (string? e) (string-append e "") e))
+
+(export pg-pool-open pg-pool-acquire pg-pool-release pg-with-connection
+        pg-lease-conn pg-pool-stats pg-pool-close)
+
+(define (make-cell) (let ((v #f)) (lambda args (if (null? args) v (set! v (car args))))))
+
+(define (pg-pool-open size connect . opts)
+  (if (or (not (integer? size)) (< size 1))
+      (error "pg: pool size must be a positive integer" size)
+      (let ((free (channel:create size))
+            (cells (let loop ((i 0) (acc (list))) (if (= i size) (list->vector (reverse acc)) (loop (+ i 1) (cons (make-cell) acc)))))
+            (wait-ms (if (pair? opts) (car opts) 30000)))
+        (let loop ((i 0)) (when (< i size) (channel:send free i) (loop (+ i 1))))
+        (list (cons 'free free) (cons 'cells cells) (cons 'size size) (cons 'closed (make-cell))
+              (cons 'connect connect) (cons 'wait-ms wait-ms)))))
+
+(define (pool-ref pool k) (cdr (assq k pool)))
+(define (slot-cell pool slot) (vector-ref (pool-ref pool 'cells) slot))
+
+(define (take-slot pool)
+  (let ((free (pool-ref pool 'free)) (limit (pool-ref pool 'wait-ms)))
+    (let loop ((waited 0))
+      (let ((s (channel:try-recv free)))
+        (cond ((integer? s) s)
+              ((>= waited limit) (error "pg: pool exhausted"))
+              (else (fiber:sleep 2) (loop (+ waited 2))))))))
+
+; a lease is (slot . connection)
+(define (closed? pool) ((pool-ref pool 'closed)))
+
+(define (pg-pool-acquire pool)
+  (when (closed? pool) (error "pg: pool is closed"))
+  (let* ((slot (take-slot pool)) (cell (slot-cell pool slot)) (c (cell)))
+    (cond ((closed? pool) (channel:send (pool-ref pool 'free) slot) (error "pg: pool is closed"))
+          ((and c (not (pg-closed? c))) (cons slot c))
+          (else
+           (let* ((failed #f)
+                  (fresh (try ((pool-ref pool 'connect)) (catch (e) (set! failed (keep-error e)) #f))))
+             (if failed
+                 (begin (cell #f) (channel:send (pool-ref pool 'free) slot) (raise failed))
+                 (begin (cell fresh) (cons slot fresh))))))))
+
+(define (pg-lease-conn lease) (cdr lease))
+
+(define (pg-pool-release pool lease)
+  (let* ((slot (car lease)) (c (cdr lease)) (cell (slot-cell pool slot)))
+    (when (or (closed? pool) (pg-closed? c) (not (string=? (pg-status c) "I")))
+      (try (pg-close c) (catch (e) #f))
+      (cell #f))
+    (channel:send (pool-ref pool 'free) slot)))
+
+(define (pg-with-connection pool proc)
+  (let ((lease (pg-pool-acquire pool)))
+    (try
+     (let ((v (proc (cdr lease)))) (pg-pool-release pool lease) v)
+     (catch (e) (let ((err (keep-error e))) (pg-pool-release pool lease) (raise err))))))
+
+(define (pg-pool-stats pool)
+  (let ((cells (pool-ref pool 'cells)))
+    (list (cons 'size (pool-ref pool 'size))
+          (cons 'open (let loop ((i 0) (n 0))
+                        (if (= i (vector-length cells)) n
+                            (loop (+ i 1) (let ((c ((vector-ref cells i))))
+                                            (if (and c (not (pg-closed? c))) (+ n 1) n)))))))))
+
+; closes the idle connections now; leased ones close when they come back
+(define (pg-pool-close pool)
+  ((pool-ref pool 'closed) #t)
+  (let ((free (pool-ref pool 'free)))
+    (let loop ()
+      (let ((s (channel:try-recv free)))
+        (when (integer? s)
+          (let* ((cell (slot-cell pool s)) (c (cell)))
+            (when c (try (pg-close c) (catch (e) #f)))
+            (cell #f))
+          (loop))))))

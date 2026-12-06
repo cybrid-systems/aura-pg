@@ -1,0 +1,29 @@
+(17.0 4242 I)
+(startup 112)
+secret
+pg: md5 authentication is not supported; use scram-sha-256
+no supported SASL mechanism
+(((1 a #t) (2 null #f)) ())
+(SELECT 2 UPDATE 3)
+(id name ok)
+(((id . 1) (name . a) (ok . #t)) ((id . 2) (name . null) (ok . #f)))
+(mid-query)
+((42))
+((80))
+pg: ERROR 42P01: relation "t" does not exist
+42P01
+((5))
+INSERT 0 1
+boom 1
+I
+one
+two
+three
+#f
+pg: server closed the connection
+(2 #f)
+pg: pool exhausted
+pg: pool exhausted
+4242
+((size . 2) (open . 2))
+pg: pool is closed

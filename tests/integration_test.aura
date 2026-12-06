@@ -1,0 +1,143 @@
+; Integration test against a live PostgreSQL (#5705).
+; Env: PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD (the server must use
+; scram-sha-256). Run: aura --grant network tests/integration_test.aura
+(require "std/string" all:)
+(require "aura-pg/client" all:)
+(require "aura-pg/pool" all:)
+
+(define (env k d) (let ((v (getenv k))) (if (and v (not (string=? v ""))) v d)))
+(define host (env "PGHOST" "127.0.0.1"))
+(define port (string->number (env "PGPORT" "5432")))
+(define user (env "PGUSER" "postgres"))
+(define db (env "PGDATABASE" "postgres"))
+(define pw (env "PGPASSWORD" ""))
+(define (connect) (pg-connect host port user db pw))
+
+(define failures 0)
+(define (check name ok)
+  (display (if ok "ok   " "FAIL ")) (display name) (newline)
+  (unless ok (set! failures (+ failures 1))))
+
+(define c (connect))
+(define ver (pg-parameter c "server_version"))
+(display "server_version ") (display ver) (newline)
+(check "connect + scram" (and (string? ver) (integer? (pg-backend-pid c))))
+
+; simple query, several statements, types
+(define rs (pg-query c "SELECT 1 AS a, 'x'::text AS b, NULL::int AS n, true AS t, 2.5::float8 AS f, '\\x0102'::bytea AS y, '{1.5,2}'::float4[] AS v; SELECT 2"))
+(check "multi-statement" (= (length rs) 2))
+(define r0 (car (pg-rows (car rs))))
+(check "decoded values" (and (= (list-ref r0 0) 1) (string=? (list-ref r0 1) "x")
+                             (eq? (list-ref r0 2) 'null) (eq? (list-ref r0 3) #t)
+                             (= (list-ref r0 4) 2.5) (= (bytes-length (list-ref r0 5)) 2)
+                             (= (vector-ref (list-ref r0 6) 0) 1.5)))
+(check "columns" (equal? (pg-columns (car rs)) (list "a" "b" "n" "t" "f" "y" "v")))
+
+; parameterized query
+(define pr (pg-execute c "SELECT $1::int + 1 AS n, $2::text AS s, $3::text IS NULL AS isnull" (list 41 "hé \"q\"" 'null)))
+(check "parameterized" (equal? (car (pg-rows pr)) (list 42 "hé \"q\"" #t)))
+(check "row alist" (equal? (cdr (assoc "n" (car (pg-row-alists pr)))) 42))
+
+; errors keep the connection usable
+(define e1 (try (pg-execute c "SELECT * FROM no_such_table_5705" (list)) (catch (e) e)))
+(check "error raised" (and (string? e1) (string-contains? e1 "42P01")))
+(check "last-error sqlstate" (string=? (cdr (assq 'code (pg-last-error c))) "42P01"))
+(check "usable after error" (= (car (car (pg-rows (pg-execute c "SELECT $1::int" (list 7))))) 7))
+
+; transactions
+(pg-query c "DROP TABLE IF EXISTS aura_pg_t; CREATE TABLE aura_pg_t (id int primary key, name text)")
+(pg-transaction c (lambda () (pg-execute c "INSERT INTO aura_pg_t VALUES ($1, $2)" (list 1 "one"))))
+(define rolled (try (pg-transaction c (lambda ()
+                                        (pg-execute c "INSERT INTO aura_pg_t VALUES ($1, $2)" (list 2 "two"))
+                                        (error "abort on purpose")))
+                    (catch (e) e)))
+(check "rollback re-raises" (string=? rolled "abort on purpose"))
+(define dup (try (pg-transaction c (lambda () (pg-execute c "INSERT INTO aura_pg_t VALUES (1, 'dup')" (list))))
+                 (catch (e) e)))
+(check "server error in transaction" (string-contains? dup "23505"))
+(check "status idle after rollback" (string=? (pg-status c) "I"))
+(check "only committed row" (equal? (pg-rows (pg-execute c "SELECT id, name FROM aura_pg_t ORDER BY id" (list)))
+                                   (list (list 1 "one"))))
+(check "insert tag" (string=? (pg-tag (pg-execute c "INSERT INTO aura_pg_t VALUES ($1, $2)" (list 3 "three"))) "INSERT 0 1"))
+(pg-query c "DROP TABLE aura_pg_t")
+
+; LISTEN / NOTIFY across two connections
+(define l (connect))
+(pg-listen l "aura_pg_jobs")
+(check "no notification yet" (not (pg-wait-notification l 200)))
+(pg-notify c "aura_pg_jobs" "hello")
+(pg-notify c "aura_pg_jobs" "world")
+(define n1 (pg-wait-notification l 5000))
+(check "notification 1" (and n1 (string=? (cdr (assq 'channel n1)) "aura_pg_jobs")
+                             (string=? (cdr (assq 'payload n1)) "hello")
+                             (= (cdr (assq 'pid n1)) (pg-backend-pid c))))
+(define n2 (pg-wait-notification l 5000))
+(check "notification 2" (and n2 (string=? (cdr (assq 'payload n2)) "world")))
+; a notification that arrives during a query is queued
+(pg-notify c "aura_pg_jobs" "queued")
+(pg-query l "SELECT pg_sleep(0.2)")
+(define q (pg-take-notifications l))
+(check "queued during query" (and (= (length q) 1) (string=? (cdr (assq 'payload (car q))) "queued")))
+(pg-unlisten l "aura_pg_jobs")
+(pg-close l)
+
+; bad password is rejected
+(define bad (try (pg-connect host port user db (string-append pw "-wrong")) (catch (e) e)))
+(check "bad password rejected" (and (string? bad) (string-contains? bad "28P01")))
+
+;; binary result format agrees with text format
+(pg-query c "SET TimeZone = 'UTC'")
+(define typed-sql "SELECT true, false, 7::int2, -42::int4, 9007199254740993::int8, 1.5::float4, -3.25::float8, 'héllo'::text, 'v'::varchar, '\\x00ff10'::bytea, date '2025-07-21', timestamp '2026-02-02 07:10:43.224832', timestamptz '2026-01-01 08:00:00+08', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, '{1.5,2.5,-3}'::float4[], '{1,NULL,3}'::int4[], '{}'::int8[], '{0.25}'::float8[], NULL::int4, '{\"a\": 1}'::jsonb")
+(define text-row (car (pg-rows (pg-execute c typed-sql (list)))))
+(define bin-row (car (pg-rows (pg-execute c typed-sql (list) 'binary))))
+(define (same a b) (if (bytes? a) (and (bytes? b) (equal? (bytes->list a) (bytes->list b))) (equal? a b)))
+(define mismatches (let loop ((t text-row) (b bin-row) (i 0) (acc (list)))
+                     (if (null? t) (reverse acc)
+                         (loop (cdr t) (cdr b) (+ i 1) (if (same (car t) (car b)) acc (cons (list i (car t) (car b)) acc))))))
+(unless (null? mismatches) (display "mismatch ") (write mismatches) (newline))
+(check "binary = text decode" (null? mismatches))
+(check "binary unsupported type raises" (string-contains? (try (pg-execute c "SELECT 1.5::numeric" (list) 'binary) (catch (e) e)) "oid 1700"))
+(check "usable after decode error" (= (car (car (pg-rows (pg-execute c "SELECT 3" (list) 'binary)))) 3))
+
+;; fibers: a pool of 2 shared by 6 fibers never opens more than 2
+(define fpool (pg-pool-open 2 connect))
+(define (pool-job k)
+  (pg-with-connection fpool
+    (lambda (cn) (car (pg-rows (pg-execute cn "SELECT $1::int, (SELECT count(*)::int FROM pg_stat_activity WHERE application_name = 'aura-pg') FROM pg_sleep(0.05)" (list k)))))))
+(define jobs (map (lambda (k) (fiber:spawn (lambda () (pool-job k)))) (list 1 2 3 4 5 6)))
+(define got (map fiber:join jobs))
+(display "pool fibers ") (write got) (write (pg-pool-stats fpool)) (newline)
+(check "pool fibers all served" (equal? (map car got) (list 1 2 3 4 5 6)))
+; the main connection plus at most 2 pooled ones while the fibers ran
+(check "pool never above size" (and (<= (cdr (assq 'open (pg-pool-stats fpool))) 2)
+                                    (<= (apply max (map cadr got)) 3)))
+(pg-pool-close fpool)
+
+;; fibers: waiting for a notification does not hold up another fiber
+(define lw (connect))
+(pg-listen lw "aura_pg_fiber")
+(define waiter (fiber:spawn (lambda () (let ((n (pg-wait-notification lw 5000))) (if n (cdr (assq 'payload n)) #f)))))
+(define ticker (fiber:spawn (lambda () (let loop ((i 0)) (if (= i 10) i (begin (fiber:sleep 10) (loop (+ i 1))))))))
+(define ticks (fiber:join ticker))
+(pg-notify c "aura_pg_fiber" "from-main")
+(define payload (fiber:join waiter))
+(display "listen fiber ") (write (list ticks payload)) (newline)
+(check "other fiber runs while one waits" (and (= ticks 10) (equal? payload "from-main")))
+(pg-close lw)
+
+; pool
+(define pool (pg-pool-open 2 connect 200))
+(define a (pg-with-connection pool (lambda (k) (car (car (pg-rows (pg-execute k "SELECT $1::int * 2" (list 21))))))))
+(check "pool query" (= a 42))
+(define k1 (pg-pool-acquire pool))
+(define k2 (pg-pool-acquire pool))
+(check "pool exhausted" (string? (try (pg-pool-acquire pool) (catch (e) e))))
+(pg-query (pg-lease-conn k1) "BEGIN")
+(pg-pool-release pool k1)          ; in a transaction: closed, not reused
+(pg-pool-release pool k2)
+(check "pool stats" (equal? (pg-pool-stats pool) (list (cons 'size 2) (cons 'open 1))))
+(pg-pool-close pool)
+(pg-close c)
+
+(display (if (= failures 0) "ALL PASSED" (string-append (number->string failures) " FAILED"))) (newline)
+(when (> failures 0) (error "aura-pg integration test failed"))
