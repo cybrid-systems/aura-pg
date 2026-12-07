@@ -67,3 +67,76 @@ jobs:
         run: |
           aura --version || true
           ./run-tests.sh
+
+  postgres-tls:
+    name: postgres 17 TLS
+    runs-on: ubuntu-24.04
+    env:
+      AURA_TLS_REF: fa95f0a3e9d3c3ce07618d8c7bd3efc9c0682bf6
+    steps:
+      - uses: actions/checkout@v4
+      - name: OpenSSL dev
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: install aura (nightly)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: aura-tls + native part
+        run: |
+          git clone https://github.com/cybrid-systems/aura-tls "$RUNNER_TEMP/aura-tls"
+          git -C "$RUNNER_TEMP/aura-tls" checkout "$AURA_TLS_REF"
+          mkdir -p "$RUNNER_TEMP/aura/include" "$RUNNER_TEMP/aura/lib"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/include/aura_ext.h -o "$RUNNER_TEMP/aura/include/aura_ext.h"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/lib/aura_value_abi.h -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          AURA_INCLUDE="$RUNNER_TEMP/aura/include" "$RUNNER_TEMP/aura-tls/native/build.sh"
+      - name: TLS certs for postgres
+        run: |
+          CERTS="$RUNNER_TEMP/certs"
+          mkdir -p "$CERTS"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$CERTS/ca.key" -out "$CERTS/ca.crt" \
+            -subj "/CN=aura-pg CI CA" -days 2
+          openssl req -newkey rsa:2048 -nodes -keyout "$CERTS/server.key" -out "$CERTS/server.csr" \
+            -subj "/CN=localhost"
+          printf 'subjectAltName=DNS:localhost\n' > "$CERTS/san.cnf"
+          openssl x509 -req -in "$CERTS/server.csr" -CA "$CERTS/ca.crt" -CAkey "$CERTS/ca.key" \
+            -CAcreateserial -out "$CERTS/server.crt" -days 2 -extfile "$CERTS/san.cnf"
+          chmod 600 "$CERTS/server.key"
+          sudo chown 999:999 "$CERTS/server.key"
+      - name: postgres 17 with ssl=on
+        run: |
+          CERTS="$RUNNER_TEMP/certs"
+          docker run -d --name pg-tls -p 5433:5432 \
+            -v "$CERTS:/certs:ro" \
+            -e POSTGRES_USER=aurapg -e POSTGRES_PASSWORD=aurapg-ci -e POSTGRES_DB=aurapg \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -e POSTGRES_INITDB_ARGS=--auth=scram-sha-256 \
+            postgres:17 \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          for i in $(seq 1 60); do
+            if docker exec pg-tls pg_isready -U aurapg >/dev/null 2>&1; then
+              echo "postgres TLS ready"; exit 0
+            fi
+            sleep 2
+          done
+          docker logs pg-tls | tail -40
+          exit 1
+      - name: tests (plaintext + TLS)
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5433"
+          PGUSER: aurapg
+          PGPASSWORD: aurapg-ci
+          PGDATABASE: aurapg
+          AURA_PG_TLS: "1"
+          AURA_TLS_ROOT: ${{ runner.temp }}/aura-tls
+          AURA_PG_CA: ${{ runner.temp }}/certs/ca.crt
+          PG_TLS_SERVER_NAME: localhost
+        run: |
+          aura --version || true
+          ./run-tests.sh
+      - name: container log on failure
+        if: failure()
+        run: docker logs pg-tls | tail -80
+      - name: stop postgres
+        if: always()
+        run: docker rm -f pg-tls >/dev/null 2>&1 || true

@@ -1,0 +1,69 @@
+; TLS integration test against a PostgreSQL with ssl=on (aura-pg#12).
+; Env: PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD as integration_test.aura,
+; AURA_PG_CA (CA that signed the server cert), PG_TLS_SERVER_NAME
+; (default localhost). Run from an app with aura-pg + aura-tls and
+; [allow-native] aura-tls = true:
+;   aura run --grant network,ffi tls_integration_test.aura
+(require "std/string" all:)
+(require "aura-pg/client" all:)
+(require "aura-pg/tls" all:)
+(require "aura-pg/pool" all:)
+
+(define (env k d) (let ((v (getenv k))) (if (and v (not (string=? v ""))) v d)))
+(define host (env "PGHOST" "127.0.0.1"))
+(define port (string->number (env "PGPORT" "5432")))
+(define user (env "PGUSER" "postgres"))
+(define db (env "PGDATABASE" "postgres"))
+(define pw (env "PGPASSWORD" ""))
+(define ca (env "AURA_PG_CA" ""))
+(define server-name (env "PG_TLS_SERVER_NAME" "localhost"))
+(define (connect) (pg-connect-tls host port user db pw
+                                  (list (cons 'ca-file ca) (cons 'server-name server-name))))
+
+(define failures 0)
+(define (check name ok)
+  (display (if ok "ok   " "FAIL ")) (display name) (newline)
+  (unless ok (set! failures (+ failures 1))))
+
+(define c (connect))
+(check "TLS connect + SCRAM" (string? (pg-parameter c "server_version")))
+(define ssl-row (car (pg-rows (pg-execute c "SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()" (list)))))
+(display "server ssl ") (write ssl-row) (newline)
+(check "server sees TLS" (eq? (car ssl-row) #t))
+(check "TLS version" (or (string=? (cadr ssl-row) "TLSv1.2") (string=? (cadr ssl-row) "TLSv1.3")))
+(check "parameterized over TLS" (= (car (car (pg-rows (pg-execute c "SELECT $1::int + 1" (list 41))))) 42))
+(check "binary over TLS" (= (car (car (pg-rows (pg-execute c "SELECT $1::int" (list 7) 'binary)))) 7))
+(check "error keeps TLS usable"
+       (let ((e (try (pg-execute c "SELECT * FROM no_such_table_tls" (list)) (catch (e) e))))
+         (and (string? e) (string-contains? e "42P01")
+              (= (car (car (pg-rows (pg-execute c "SELECT 1" (list))))) 1))))
+(check "ping over TLS" (pg-ping c))
+(pg-close c)
+
+; certificate checks
+(define untrusted (try (pg-connect-tls host port user db pw
+                                       (list (cons 'verify #t) (cons 'server-name server-name)))
+                       (catch (e) e)))
+(check "untrusted CA rejected" (and (string? untrusted) (string-contains? untrusted "certificate verify failed")))
+(define wrong-name (try (pg-connect-tls host port user db pw
+                                       (list (cons 'ca-file ca) (cons 'server-name "wrong.invalid")))
+                        (catch (e) e)))
+(check "hostname mismatch rejected" (and (string? wrong-name) (string-contains? wrong-name "certificate verify failed")))
+(define insecure (pg-connect-tls host port user db pw
+                                 (list (cons 'verify #f) (cons 'server-name server-name))))
+(check "verify off still connects" (string? (pg-parameter insecure "server_version")))
+(pg-close insecure)
+
+; bad password over TLS is a server auth error, not a TLS failure
+(define badpw (try (pg-connect-tls host port user db (string-append pw "-wrong")
+                                   (list (cons 'ca-file ca) (cons 'server-name server-name)))
+                   (catch (e) e)))
+(check "bad password over TLS" (and (string? badpw) (string-contains? badpw "28P01")))
+
+; pool over TLS (health pings also go through TLS)
+(define pool (pg-pool-open 2 connect))
+(check "pool over TLS" (= (pg-with-connection pool (lambda (k) (car (car (pg-rows (pg-execute k "SELECT $1::int * 2" (list 21))))))) 42))
+(pg-pool-close pool)
+
+(display (if (= failures 0) "ALL PASSED" (string-append (number->string failures) " FAILED"))) (newline)
+(when (> failures 0) (error "aura-pg TLS integration test failed"))

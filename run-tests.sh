@@ -1,6 +1,8 @@
 #!/bin/sh
 # run-tests.sh — unit tests (no server) and, when PGHOST is set, the live
 # integration test. AURA defaults to `aura` on PATH.
+# AURA_PG_TLS=1 adds the TLS integration test; set AURA_TLS_ROOT to the
+# aura-tls checkout and AURA_PG_CA to the CA that signed the server cert.
 set -u
 AURA=${AURA:-aura}
 cd "$(dirname "$0")"
@@ -23,7 +25,21 @@ if [ -n "${PGHOST:-}" ]; then
   out=$("$AURA" --grant network tests/integration_test.aura 2>&1)
   printf '%s\n' "$out" | grep -v '^aura: preset='
   case "$out" in *"ALL PASSED"*) ;; *) fail=1 ;; esac
-  if [ "${AURA_PG_BENCH:-0}" = 1 ]; then
+  if [ "${AURA_PG_TLS:-0}" = 1 ]; then
+  : "${AURA_TLS_ROOT:?set AURA_TLS_ROOT to the aura-tls checkout}"
+  ROOT=$(pwd)
+  export AURA_TLS_EXT="${AURA_TLS_EXT:-$AURA_TLS_ROOT/native/libaura_tls_ext.so}"
+  APP=$(mktemp -d "${TMPDIR:-/tmp}/pg-tls.XXXXXX")
+  printf '[package]\nname = "pgtls"\nversion = "0.0.0"\n\n[allow-native]\naura-tls = true\n' > "$APP/aura.toml"
+  cp tests/tls_integration_test.aura "$APP/"
+  out=$( cd "$APP" && "$AURA" add aura-pg --path "$ROOT" >/dev/null && "$AURA" add aura-tls --path "$AURA_TLS_ROOT" >/dev/null &&
+         "$AURA" run --grant network,ffi tls_integration_test.aura 2>&1 )
+  printf '%s\n' "$out" | grep -v '^aura: \(preset\|project\)='
+  case "$out" in *"ALL PASSED"*) ;; *) echo "FAIL tls_integration_test.aura"; fail=1 ;; esac
+  rm -rf "$APP"
+fi
+
+if [ "${AURA_PG_BENCH:-0}" = 1 ]; then
     "$AURA" --grant network tests/bench_decode.aura 2>&1 | grep -v '^aura: preset='
     # with the native decoder (aura-pg#7): a throwaway app that depends on
     # aura-pg and pg-native (native/, needs [allow-native]); AURA_PG_EXT

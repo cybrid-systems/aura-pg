@@ -65,11 +65,27 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
 
 本包声明 `capabilities = ["network"]`，应用不授予 network 时连接会被拒（`effect-denied`）。
 
+### TLS（可选，依赖 aura-tls）
+
+明文 `pg-connect` 仍是默认路径；TLS 只在 `aura-pg/tls` 里，需要 [aura-tls](https://github.com/cybrid-systems/aura-tls) 及其原生部件：
+
+```scheme
+(require "aura-pg/tls" all:)
+(define c (pg-connect-tls "db.example.com" 5432 "app" "appdb" pw
+                          '((ca-file . "/etc/ssl/certs/ca-certificates.crt")
+                            (server-name . "db.example.com"))))
+```
+
+`pg-connect-tls` 先发 PostgreSQL SSLRequest，服务端回 `S` 后把 socket 交给 aura-tls 做握手，启动消息与 SCRAM 全在 TLS 上；服务端回 `N` 默认报错，可显式 `(allow-plaintext . #t)`。默认校验证书链与主机名（`ca-file` / `ca-path` / `server-name`），`(verify . #f)` 才关闭。
+
+应用需要 `aura add aura-tls --path <aura-tls>`、`[allow-native] aura-tls = true`、`--grant network,ffi`，并构建 `native/libaura_tls_ext.so`（`AURA_TLS_EXT` 指定路径）。CI 的 `postgres-tls` job 用 `ssl=on` 的 PostgreSQL 17 跑明文 + TLS 两套测试。
+
 ## 模块
 
 | 模块 | 内容 |
 |---|---|
 | `aura-pg/client` | 连接、认证、查询、事务、LISTEN/NOTIFY、ping、预编译语句缓存 |
+| `aura-pg/tls` | 可选 TLS：PostgreSQL SSLRequest + aura-tls，SCRAM 叠在 TLS 之上 |
 | `aura-pg/pool` | 固定大小连接池，可跨 fiber 共用；借出等待、空闲/存活上限、借出前健康检查 |
 | `aura-pg/wire` | 消息编解码 |
 | `aura-pg/scram` | SCRAM-SHA-256（RFC 5802 / 7677） |
@@ -117,7 +133,7 @@ CI（`.github/workflows/ci.yml`）：一个无服务 job 只跑夹具；另外�
   原生解码达到 3 ms 目标（best-of-5，两次 1–2 ms），结果与纯 Aura 解码逐值相同。此前的瓶颈是 host 逐值构造 Aura 值（aura#5856），经 `make_rows_typed`、日期文本缓存与 DataRow 预扫后降到约 2.6k Ir/行。
 - 在 Aura 修复 aura#5839 之前，包里在 catch 中先复制错误消息再清理。
 - `--jit` 暂时解析不到包内自名 require（aura#5840），会退回解释器，结果不变。
-- 非目标：COPY、主备切换、迁移、TLS（等 aura-tls）。
+- 非目标：COPY、主备切换、迁移。TLS 由可选的 `aura-pg/tls` + aura-tls 提供；`pg-connect` 明文路径不变。
 
 ## 许可
 

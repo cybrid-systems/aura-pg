@@ -45,7 +45,7 @@
 (require "aura-pg/scram" all:)
 (require "aura-pg/decode" all:)
 
-(export pg-connect pg-connect-transport pg-tcp-transport
+(export pg-connect pg-connect-transport pg-tcp-transport pg-negotiate-tls
         pg-query pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
         pg-ping pg-prepare pg-deallocate pg-deallocate-all
         pg-execute-prepared pg-execute-cached
@@ -80,6 +80,24 @@
                                     ((eq? r 'timeout) 'timeout)
                                     (else #f)))))
               (cons 'close (lambda () (tcp-close sock)))))))
+
+; PostgreSQL SSLRequest: int32 length 8, int32 code 80877103. The server
+; answers one byte 'S' (upgrade to TLS) or 'N' (plaintext only).
+(define (pg-ssl-request-message)
+  (pg-u8-list->bytes (append (pg-int32 8) (pg-int32 80877103))))
+
+(define (pg-negotiate-tls transport . opts)
+  (let ((send (cdr (assq 'send transport)))
+        (recv (cdr (assq 'recv transport)))
+        (ms (if (pair? opts) (car opts) default-timeout-ms)))
+    (send (pg-ssl-request-message))
+    (let ((b (recv ms)))
+      (cond ((eq? b 'timeout) (error "pg: timed out waiting for SSLRequest reply"))
+            ((not (bytes? b)) (error "pg: server closed during SSLRequest"))
+            ((not (= (bytes-length b) 1)) (error "pg: unexpected SSLRequest reply"))
+            ((= (bytes-ref b 0) 83) #t)
+            ((= (bytes-ref b 0) 78) #f)
+            (else (error "pg: server refused SSLRequest" (bytes-ref b 0)))))))
 
 ; ── connection state ────────────────────────────────────────────────
 ; The connection is a closure over its state; every operation goes

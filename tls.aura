@@ -1,0 +1,58 @@
+; aura-pg/tls — TLS connections through aura-tls (aura-pg#12)
+;
+;   (pg-connect-tls host port user database password [opts]) → conn
+;       Sends PostgreSQL SSLRequest, hands the socket to aura-tls, then
+;       runs the normal startup + SCRAM over TLS. opts:
+;         (ca-file . path) (ca-path . dir)   trust roots (default: system)
+;         (verify . bool)                    default #t
+;         (server-name . name)               hostname for SNI/verification
+;                                            (default host)
+;         (tls-lib . path)                   aura-tls native part
+;         (allow-plaintext . bool)           accept the server's 'N'
+;                                            (default #f: raise)
+;         (timeout-ms . n)                   TCP/SSLRequest/handshake
+;                                            (default 30000)
+;       Requires aura-tls, its native part, grants network,ffi, and
+;       [allow-native] aura-tls = true in the app.
+;
+;   (pg-upgrade-tls transport host [opts]) → tls transport
+;       Only the SSLRequest + TLS layer for a custom transport.
+;
+; The plaintext pg-connect path is unchanged; TLS is opt-in here.
+
+(require "aura-pg/client" all:)
+(require "aura-tls/tls" all:)
+
+(export pg-connect-tls pg-upgrade-tls)
+
+(define (opt opts key default)
+  (let ((hit (assoc key opts))) (if hit (cdr hit) default)))
+
+(define (load-tls opts)
+  (let ((lib (opt opts 'tls-lib #f)))
+    (if lib (tls-load lib) (tls-load))))
+
+(define (pg-upgrade-tls transport host . opt-args)
+  (let ((opts (if (pair? opt-args) (car opt-args) (list))))
+    (load-tls opts)
+    (tls-upgrade transport host opts)))
+
+(define (pg-connect-tls host port user database password . opt-args)
+  (let* ((opts (if (pair? opt-args) (car opt-args) (list)))
+         (timeout (opt opts 'timeout-ms 30000))
+         (server-name (opt opts 'server-name host))
+         (allow-plain (opt opts 'allow-plaintext #f)))
+    (load-tls opts)  ; before opening a socket, so a missing native part leaks none
+    (let ((base (pg-tcp-transport host port timeout))
+          (tls #f)
+          (handed #f))
+      (try
+       (let ((upgraded (pg-negotiate-tls base timeout)))
+         (unless upgraded
+           (unless allow-plain (error "pg: server does not support TLS")))
+         (when upgraded (set! tls (tls-upgrade base server-name opts)))
+         (set! handed #t)
+         (pg-connect-transport (if tls tls base) user database password))
+       (catch (e)
+         (unless handed (try ((cdr (assq 'close base))) (catch (x) #f)))
+         (raise e))))))

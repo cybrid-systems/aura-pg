@@ -2,6 +2,11 @@
 
 ## 未发布
 
+TLS 与连接池加固（aura-pg#11、#12）：
+
+- 可选 `aura-pg/tls`：`pg-connect-tls` 发 SSLRequest 后经 aura-tls（OpenSSL 3）握手，启动与 SCRAM 全在 TLS 上；默认校验证书链与主机名，服务端 `N` 默认报错，`verify . #f` / `allow-plaintext` 可显式放宽。明文 `pg-connect` 默认路径不变。
+- CI 新增 `postgres-tls`：`ssl=on` 的 PostgreSQL 17 上跑明文 + TLS 集成测试（含错误 CA、主机名不匹配、TLS 池）。
+
 连接池加固与预编译语句缓存（aura-pg#11）：
 
 - `pg-pool-open` 第三个参数可为选项 alist：`wait-ms`、`idle-ms`、`max-lifetime-ms`、`health-check`（默认开）、`health-check-ms`。空闲/过期连接在借出前关闭重建，容量不超过 size；`pg-pool-maintain` 立即清理空闲、过期或已断开的连接。

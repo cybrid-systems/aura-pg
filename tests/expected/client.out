@@ -32,6 +32,11 @@ pg: ping timed out
 ((size . 1) (open . 0))
 (4 #f)
 (6 #f)
+#t
+((0 0 0 8 4 210 22 47))
+#f
+pg: server refused SSLRequest 88
+pg: timed out waiting for SSLRequest reply
 (2 #f)
 pg: pool exhausted
 pg: pool exhausted

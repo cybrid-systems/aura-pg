@@ -187,6 +187,14 @@
 (pg-pool-release p-hc h2)
 (pg-pool-close p-hc)
 
+; 15. SSLRequest negotiation: 'S' upgrades, 'N' refuses, anything else errors
+(define t15 (scripted (list (string->bytes "S"))))
+(display (pg-negotiate-tls t15)) (newline)
+(display (map bytes->list ((cdr (assq 'sent t15))))) (newline)
+(display (pg-negotiate-tls (scripted (list (string->bytes "N"))))) (newline)
+(display (try (pg-negotiate-tls (scripted (list (string->bytes "X")))) (catch (e) e))) (newline)
+(display (try (pg-negotiate-tls (scripted (list)) 20) (catch (e) e))) (newline)
+
 ; 10. pool over scripted connections
 (define opened 0)
 (define pool (pg-pool-open 2 (lambda () (set! opened (+ opened 1))
