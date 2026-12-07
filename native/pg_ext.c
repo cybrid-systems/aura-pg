@@ -379,6 +379,23 @@ static int has_make_rows_typed(void) {
            g_host->make_rows_typed != 0;
 }
 
+/* Reserve n bytes at the arena tail and return them; the caller fills them.
+ * Offsets, not pointers, go into cells: a later realloc moves the arena. */
+static char* arena_reserve(typed_batch* tb, size_t n) {
+    if (tb->text_len + n > tb->text_cap) {
+        size_t cap = tb->text_cap ? tb->text_cap : 4096;
+        char* grown;
+        while (cap < tb->text_len + n)
+            cap *= 2;
+        grown = realloc(tb->text, cap);
+        if (!grown)
+            return NULL;
+        tb->text = grown;
+        tb->text_cap = cap;
+    }
+    return tb->text + tb->text_len;
+}
+
 static int arena_text(typed_batch* tb, aura_cell* cell, const char* p, size_t n) {
     if (tb->text_len + n > tb->text_cap) {
         size_t cap = tb->text_cap ? tb->text_cap : 4096;
@@ -540,15 +557,26 @@ static int column_cell(decoder* dc, typed_batch* tb, aura_cell* cell, uint32_t o
         n = cached_date(tb, text, sizeof text, rd_s32(p));
         if (n < 0) break;
         return arena_text(tb, cell, text, (size_t)n) == 0 ? 0 : (dc->err = "pg: out of memory", -1);
-    case 1114: case 1184:
+    case 1114: case 1184: {
+        size_t off = tb->text_len;
+        char* dst;
         if (len != 8) break;
-        n = cached_timestamp(tb, text, sizeof text, rd_s64(p));
+        dst = arena_reserve(tb, 32);
+        if (!dst)
+            return dc->err = "pg: out of memory", -1;
+        n = cached_timestamp(tb, dst, 32, rd_s64(p));
         if (n < 0) break;
-        if (oid == 1184 && (size_t)n + 3 < sizeof text) {
-            memcpy(text + n, "+00", 3);
+        if (oid == 1184) {
+            if ((size_t)n + 3 > 32) break;
+            memcpy(dst + n, "+00", 3);
             n += 3;
         }
-        return arena_text(tb, cell, text, (size_t)n) == 0 ? 0 : (dc->err = "pg: out of memory", -1);
+        cell->kind = CELL_ARENA | AURA_CELL_STRING;
+        cell->len = (uint32_t)n;
+        cell->u.i = (int64_t)off;
+        tb->text_len = off + (size_t)n;
+        return 0;
+    }
     case 2950: {
         static const char hex[] = "0123456789abcdef";
         int i, o = 0;
