@@ -1,0 +1,141 @@
+; aura-pg/router — primary + read replicas with failover (aura-pg#13)
+;
+;   (pg-router-open primary replicas [opts]) → router
+;       primary: connection thunk
+;       replicas: list of connection thunks (may be empty)
+;       opts: (size . 4) per-endpoint pool size, (wait-ms . 30000)
+;   (pg-router-read r sql params ['binary])   → result
+;   (pg-router-write r sql params ['binary])  → result
+;   (pg-router-execute r 'read|'write sql params ['binary])
+;   (pg-router-with r 'read|'write proc)      → proc's value
+;   (pg-router-close r)
+;
+; Reads rotate over replicas in a read-only transaction. A replica that
+; fails to connect or drops its connection is skipped; if every replica
+; fails, the read runs on the primary. A read-only violation (SQLSTATE
+; 25006) is NOT failed over — a write sent to pg-router-read must not run
+; on the primary by accident. Writes always go to the primary.
+;
+; Each endpoint is a fixed-size pg-pool, so health checks, idle/lifetime
+; limits and reconnects from aura-pg/pool apply per endpoint.
+
+(require "aura-pg/client" all:)
+(require "aura-pg/pool" all:)
+
+(export pg-router-open pg-router-close pg-router-read pg-router-write
+        pg-router-execute pg-router-with pg-router-stats)
+
+(define (opt opts key default)
+  (let ((hit (assoc key opts))) (if hit (cdr hit) default)))
+
+(define (make-rotation n)
+  (let ((i 0))
+    (lambda ()
+      (let ((v (remainder i n))) (set! i (remainder (+ i 1) n)) v))))
+
+(define (pg-router-open primary replicas . opt-args)
+  (let* ((opts (if (pair? opt-args) (car opt-args) (list)))
+         (size (opt opts 'size 4))
+         (wait (opt opts 'wait-ms 30000))
+         (open (lambda (thunk) (pg-pool-open size thunk (list (cons 'wait-ms wait))))))
+    (list (cons 'primary (open primary))
+          (cons 'replicas (map open replicas))
+          (cons 'next (if (null? replicas) #f (make-rotation (length replicas)))))))
+
+(define (router-ref r k) (cdr (assq k r)))
+
+; → (ok . value) | (code . message); code is #f for a connection failure
+(define (try-read-on pool sql params fmt)
+  (try
+   (let ((lease (pg-pool-acquire pool)))
+     (let ((c (pg-lease-conn lease)))
+       (try
+        (let ((v
+               (begin
+                 (pg-query c "BEGIN READ ONLY")
+                 (try
+                  (let ((res (if fmt (pg-execute c sql params fmt) (pg-execute c sql params))))
+                    (pg-query c "COMMIT")
+                    res)
+                  (catch (e)
+                    (try (pg-query c "ROLLBACK") (catch (x) #f))
+                    (raise e))))))
+          (pg-pool-release pool lease)
+          (cons 'ok v))
+        (catch (e)
+          (let ((le (pg-last-error c)))
+            (pg-pool-release pool lease)
+            (cons (if le (cdr (assq 'code le)) #f) e))))))
+   (catch (e) (cons #f e))))
+
+(define (read-only-result reply)
+  (cond ((null? reply) (error "pg-router: empty reply"))
+        ((eq? (car reply) 'ok) (cdr reply))
+        (else (raise (cdr reply)))))
+
+(define (pg-router-read r sql params . fmt)
+  (let* ((replicas (router-ref r 'replicas))
+         (next (router-ref r 'next)))
+    (let loop ((tried 0) (last #f))
+      (cond ((< tried (length replicas))
+             (let ((reply (try-read-on (list-ref replicas (next)) sql params (if (pair? fmt) (car fmt) #f))))
+               (cond ((eq? (car reply) 'ok) (cdr reply))
+                     ((equal? (car reply) "25006") (raise (cdr reply)))
+                     (else (loop (+ tried 1) reply)))))
+            (else
+             ; all replicas failed: primary, still read-only so a misrouted
+             ; write cannot land there
+             (read-only-result (try-read-on (router-ref r 'primary) sql params (if (pair? fmt) (car fmt) #f))))))))
+
+(define (pg-router-write r sql params . fmt)
+  (pg-with-connection (router-ref r 'primary)
+    (lambda (c) (if (pair? fmt) (pg-execute c sql params (car fmt)) (pg-execute c sql params)))))
+
+(define (pg-router-execute r kind sql params . fmt)
+  (cond ((eq? kind 'read) (if (pair? fmt) (pg-router-read r sql params (car fmt)) (pg-router-read r sql params)))
+        ((eq? kind 'write) (if (pair? fmt) (pg-router-write r sql params (car fmt)) (pg-router-write r sql params)))
+        (else (error "pg-router: kind must be 'read or 'write" kind))))
+
+; → (ok . value) | (code . message)
+(define (try-read-with-on pool proc)
+  (try
+   (let ((lease (pg-pool-acquire pool)))
+     (let ((c (pg-lease-conn lease)))
+       (try
+        (let ((v (begin
+                   (pg-query c "BEGIN READ ONLY")
+                   (try
+                    (let ((x (proc c))) (pg-query c "COMMIT") x)
+                    (catch (e)
+                      (try (pg-query c "ROLLBACK") (catch (x) #f))
+                      (raise e))))))
+          (pg-pool-release pool lease)
+          (cons 'ok v))
+        (catch (e)
+          (let ((le (pg-last-error c)))
+            (pg-pool-release pool lease)
+            (cons (if le (cdr (assq 'code le)) #f) e))))))
+   (catch (e) (cons #f e))))
+
+(define (pg-router-with r kind proc)
+  (cond
+   ((eq? kind 'write) (pg-with-connection (router-ref r 'primary) proc))
+   ((eq? kind 'read)
+    (let ((replicas (router-ref r 'replicas)) (next (router-ref r 'next)))
+      (let loop ((tried 0))
+        (if (< tried (length replicas))
+            (let ((reply (try-read-with-on (list-ref replicas (next)) proc)))
+              (cond ((eq? (car reply) 'ok) (cdr reply))
+                    ((equal? (car reply) "25006") (raise (cdr reply)))
+                    (else (loop (+ tried 1)))))
+            (let ((reply (try-read-with-on (router-ref r 'primary) proc)))
+              (if (eq? (car reply) 'ok) (cdr reply) (raise (cdr reply))))))))
+   (else (error "pg-router: kind must be 'read or 'write" kind))))
+
+(define (pg-router-stats r)
+  (list (cons 'primary (pg-pool-stats (router-ref r 'primary)))
+        (cons 'replicas (map pg-pool-stats (router-ref r 'replicas)))))
+
+(define (pg-router-close r)
+  (pg-pool-close (router-ref r 'primary))
+  (for-each pg-pool-close (router-ref r 'replicas)))

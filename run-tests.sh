@@ -1,6 +1,8 @@
 #!/bin/sh
 # run-tests.sh — unit tests (no server) and, when PGHOST is set, the live
 # integration test. AURA defaults to `aura` on PATH.
+# The PGHOST run also executes tests/features_integration_test.aura
+# (COPY / migrate / router / queue) with --grant network,write.
 # AURA_PG_TLS=1 adds the TLS integration test; set AURA_TLS_ROOT to the
 # aura-tls checkout and AURA_PG_CA to the CA that signed the server cert.
 set -u
@@ -25,6 +27,9 @@ if [ -n "${PGHOST:-}" ]; then
   out=$("$AURA" --grant network tests/integration_test.aura 2>&1)
   printf '%s\n' "$out" | grep -v '^aura: preset='
   case "$out" in *"ALL PASSED"*) ;; *) fail=1 ;; esac
+  out=$("$AURA" --grant network,write tests/features_integration_test.aura 2>&1)
+  printf '%s\n' "$out" | grep -v '^aura: preset='
+  case "$out" in *"ALL PASSED"*) ;; *) echo "FAIL features_integration_test.aura"; fail=1 ;; esac
   if [ "${AURA_PG_TLS:-0}" = 1 ]; then
   : "${AURA_TLS_ROOT:?set AURA_TLS_ROOT to the aura-tls checkout}"
   ROOT=$(pwd)

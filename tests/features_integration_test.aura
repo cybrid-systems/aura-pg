@@ -1,0 +1,129 @@
+; COPY / migrate / router / queue integration (aura-pg#13).
+; Env: PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD.
+; Run: aura --grant network,write tests/features_integration_test.aura
+(require "std/bytes" all:)
+(require "std/fs" all:)
+(require "std/string" all:)
+(require "aura-pg/client" all:)
+(require "aura-pg/migrate" all:)
+(require "aura-pg/router" all:)
+(require "aura-pg/queue" all:)
+
+(define (env k d) (let ((v (getenv k))) (if (and v (not (string=? v ""))) v d)))
+(define host (env "PGHOST" "127.0.0.1"))
+(define port (string->number (env "PGPORT" "5432")))
+(define user (env "PGUSER" "postgres"))
+(define db (env "PGDATABASE" "postgres"))
+(define pw (env "PGPASSWORD" ""))
+(define (connect) (pg-connect host port user db pw))
+(define (connect-as name)
+  (let ((c (connect))) (pg-query c (string-append "SET application_name = '" name "'")) c))
+
+(define failures 0)
+(define (check name ok)
+  (display (if ok "ok   " "FAIL ")) (display name) (newline)
+  (unless ok (set! failures (+ failures 1))))
+
+(define c (connect))
+
+; ── COPY ────────────────────────────────────────────────────────────
+(pg-query c "DROP TABLE IF EXISTS aura_pg_copy_t; CREATE TABLE aura_pg_copy_t (id int, name text)")
+(check "copy in" (string=? (pg-copy-in c "COPY aura_pg_copy_t FROM STDIN"
+                                             (list "1\tone\n" "2\ttwo\n" "3\tthree\n"))
+                            "COPY 3"))
+(check "copy out" (string=? (bytes->string (pg-copy-out c "COPY aura_pg_copy_t TO STDOUT"))
+                            "1\tone\n2\ttwo\n3\tthree\n"))
+(define streamed (make-bytes 0 0))
+(check "copy out stream"
+       (string=? (pg-copy-out-stream c "COPY aura_pg_copy_t TO STDOUT"
+                                     (lambda (b) (set! streamed (bytes-append streamed b))))
+                 "COPY 3"))
+(check "copy out stream bytes" (string=? (bytes->string streamed) "1\tone\n2\ttwo\n3\tthree\n"))
+(define sender (pg-copy-in-start c "COPY aura_pg_copy_t FROM STDIN"))
+(pg-copy-send sender "4\tfour\n")
+(check "copy start/send/end" (string=? (pg-copy-end sender) "COPY 1"))
+(define bad-copy (try (pg-copy-in c "COPY aura_pg_copy_t FROM STDIN" (list "bad\ttoo\tmany\n")) (catch (e) e)))
+(check "copy in error" (and (string? bad-copy) (string-contains? bad-copy "22P04")))
+(check "copy usable after error" (= (car (car (pg-rows (car (pg-query c "SELECT count(*) FROM aura_pg_copy_t"))))) 4))
+(check "copy out rejects non-copy"
+       (string-contains? (try (pg-copy-out c "SELECT 1") (catch (e) e)) "not a COPY TO STDOUT"))
+(pg-query c "DROP TABLE aura_pg_copy_t")
+
+; ── migrate ─────────────────────────────────────────────────────────
+(define mdir (path-join (env "TMPDIR" "/tmp")
+                        (string-append "aura-pg-mig-" (number->string (monotonic-ms)))))
+(make-directory mdir)
+(file-write (path-join mdir "001_init.sql")
+            "DROP TABLE IF EXISTS aura_pg_mig_t; CREATE TABLE aura_pg_mig_t (id int);")
+(file-write (path-join mdir "002_more.sql")
+            "ALTER TABLE aura_pg_mig_t ADD COLUMN name text;")
+(pg-query c "DROP TABLE IF EXISTS aura_pg_migrations")
+(check "migrate applies in order"
+       (equal? (pg-migrate c mdir) (list "001_init.sql" "002_more.sql")))
+(check "migrate second run is a no-op" (null? (pg-migrate c mdir)))
+(check "migrate status" (equal? (pg-migrate-status c mdir)
+                                (list (cons "001_init.sql" "applied") (cons "002_more.sql" "applied"))))
+(file-write (path-join mdir "002_more.sql") "ALTER TABLE aura_pg_mig_t ADD COLUMN name text; ")
+(define changed (try (pg-migrate c mdir) (catch (e) e)))
+(check "migrate checksum mismatch" (and (string? changed) (string-contains? changed "checksum changed")))
+(file-write (path-join mdir "002_more.sql") "ALTER TABLE aura_pg_mig_t ADD COLUMN name text;")
+(file-write (path-join mdir "003_bad.sql") "SELECT 1; SELECT * FROM no_such_table_13;")
+(check "failed migration errors" (string? (try (pg-migrate c mdir) (catch (e) e))))
+(check "failed migration not recorded"
+       (let ((r (car (pg-query c "SELECT count(*) FROM aura_pg_migrations"))))
+         (= (car (car (pg-rows r))) 2)))
+(pg-query c "DROP TABLE aura_pg_mig_t; DROP TABLE aura_pg_migrations")
+
+; ── router ──────────────────────────────────────────────────────────
+(define router (pg-router-open (lambda () (connect-as "primary"))
+                               (list (lambda () (connect-as "replica-a"))
+                                     (lambda () (connect-as "replica-b")))
+                               '((size . 1))))
+(define (app res) (car (car (pg-rows res))))
+(check "router read rotates"
+       (equal? (list (app (pg-router-read router "SELECT current_setting('application_name')" (list)))
+                     (app (pg-router-read router "SELECT current_setting('application_name')" (list))))
+               (list "replica-a" "replica-b")))
+(check "router write primary"
+       (string=? (app (pg-router-write router "SELECT current_setting('application_name')" (list))) "primary"))
+(check "router read is read-only"
+       (string-contains? (try (pg-router-read router "CREATE TEMP TABLE no_write_13 (x int)" (list)) (catch (e) e))
+                         "25006"))
+(define bad-router (pg-router-open (lambda () (connect-as "primary"))
+                                   (list (lambda () (pg-connect "127.0.0.1" 1 "x" "x" "")))))
+(check "router skips dead replica"
+       (string=? (app (pg-router-read bad-router "SELECT current_setting('application_name')" (list))) "primary"))
+(define no-replica (pg-router-open (lambda () (connect-as "primary")) (list)))
+(check "router read without replicas"
+       (string=? (app (pg-router-read no-replica "SELECT current_setting('application_name')" (list))) "primary"))
+(pg-router-close router) (pg-router-close bad-router) (pg-router-close no-replica)
+
+; ── queue ───────────────────────────────────────────────────────────
+(define c2 (connect))
+(define q1 (pg-queue-open c "aura_pg_jobs_t"))
+(define q2 (pg-queue-open c2 "aura_pg_jobs_t"))
+(pg-query c "DROP TABLE IF EXISTS aura_pg_jobs_t")
+(pg-queue-close q1)
+(define q1 (pg-queue-open c "aura_pg_jobs_t"))
+(define q2 (pg-queue-open c2 "aura_pg_jobs_t"))
+(define id (pg-queue-push q1 "hello"))
+(check "queue push/pop" (= id (cdr (assq 'id (pg-queue-pop q2 1000)))))
+(check "queue ack" (pg-queue-ack q2 id))
+(check "queue empty" (not (pg-queue-pop q2 100)))
+(pg-queue-push q1 "late")
+(define t0 (monotonic-ms))
+(define woke (pg-queue-pop q2 5000))
+(check "queue wakes on notify" (and woke (< (- (monotonic-ms) t0) 1000)))
+(pg-queue-fail q2 (cdr (assq 'id woke)))
+(check "queue fail retries" (= (cdr (assq 'attempts (pg-queue-pop q2 1000))) 2))
+(pg-queue-push q1 "a") (pg-queue-push q1 "b")
+(define j1 (fiber:spawn (lambda () (cdr (assq 'id (pg-queue-pop q2 2000))))))
+(define j2 (fiber:spawn (lambda () (cdr (assq 'id (pg-queue-pop q1 2000))))))
+(check "queue consumers never share" (not (= (fiber:join j1) (fiber:join j2))))
+(pg-queue-close q1) (pg-queue-close q2)
+(pg-query c "DROP TABLE aura_pg_jobs_t")
+(pg-close c2)
+(pg-close c)
+
+(display (if (= failures 0) "ALL PASSED" (string-append (number->string failures) " FAILED"))) (newline)
+(when (> failures 0) (error "aura-pg features integration test failed"))

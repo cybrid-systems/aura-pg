@@ -1,0 +1,123 @@
+; aura-pg/queue — PostgreSQL-backed job queue with LISTEN wakeups (aura-pg#13)
+;
+;   (pg-queue-open conn table [opts]) → queue
+;   (pg-queue-push q payload) → id        payload: text/string
+;   (pg-queue-pop q [timeout-ms]) → job | #f
+;       job: ((id . n) (payload . s) (attempts . n)); the row is 'running'
+;   (pg-queue-ack q id) → #t/#f           delete the finished job
+;   (pg-queue-fail q id [delay-ms]) → #t  requeue with delay, or 'failed
+;                                          after max-attempts
+;   (pg-queue-count q) → ready jobs
+;   (pg-queue-close q)                    UNLISTEN (the connection stays open)
+;
+; Claiming uses UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED),
+; so several consumers on different connections never take the same row.
+; pg-queue-push sends NOTIFY on the queue channel; a waiting pop wakes at
+; once. Notifications are hints only: pop also re-checks the table every
+; second, so a lost NOTIFY or a delayed retry never strands a job.
+;
+; opts: (channel . "name") default table, (max-attempts . 5).
+; table must be a simple name (it is quoted as one identifier).
+
+(require "aura-pg/client" all:)
+
+(export pg-queue-open pg-queue-push pg-queue-pop pg-queue-ack
+        pg-queue-fail pg-queue-count pg-queue-close)
+
+(define (opt opts key default)
+  (let ((hit (assoc key opts))) (if hit (cdr hit) default)))
+
+(define (qref q k) (cdr (assq k q)))
+
+(define (pg-queue-open conn table . opt-args)
+  (let* ((opts (if (pair? opt-args) (car opt-args) (list)))
+         (qt (pg-quote-ident table))
+         (channel (opt opts 'channel table))
+         (max-attempts (opt opts 'max-attempts 5)))
+    (pg-query conn
+              (string-append
+               "CREATE TABLE IF NOT EXISTS " qt
+               " (id bigserial PRIMARY KEY, payload text NOT NULL,"
+               "  state text NOT NULL DEFAULT 'ready',"
+               "  attempts int NOT NULL DEFAULT 0,"
+               "  run_at timestamptz NOT NULL DEFAULT now(),"
+               "  created_at timestamptz NOT NULL DEFAULT now(),"
+               "  updated_at timestamptz NOT NULL DEFAULT now())"))
+    (pg-query conn
+              (string-append "CREATE INDEX IF NOT EXISTS " (pg-quote-ident (string-append table "_ready_idx"))
+                             " ON " qt " (state, run_at, id)"))
+    (pg-listen conn channel)
+    (list (cons 'conn conn) (cons 'table table) (cons 'qt qt)
+          (cons 'channel channel) (cons 'max-attempts max-attempts))))
+
+(define (pg-queue-push q payload)
+  (let* ((conn (qref q 'conn))
+         (r (pg-execute conn
+                        (string-append "INSERT INTO " (qref q 'qt) " (payload) VALUES ($1) RETURNING id")
+                        (list payload)))
+         (id (car (car (pg-rows r)))))
+    (pg-notify conn (qref q 'channel) (number->string id))
+    id))
+
+(define (pg-queue-claim q)
+  (let* ((r (pg-execute (qref q 'conn)
+                        (string-append
+                         "WITH candidate AS ("
+                         " SELECT id FROM " (qref q 'qt)
+                         " WHERE state = 'ready' AND run_at <= now()"
+                         " ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)"
+                         " UPDATE " (qref q 'qt)
+                         " SET state = 'running', attempts = attempts + 1, updated_at = now()"
+                         " WHERE id = (SELECT id FROM candidate)"
+                         " RETURNING id, payload, attempts")
+                        (list)))
+         (rows (pg-rows r)))
+    (if (null? rows)
+        #f
+        (let ((row (car rows)))
+          (list (cons 'id (list-ref row 0))
+                (cons 'payload (list-ref row 1))
+                (cons 'attempts (list-ref row 2)))))))
+
+(define (pg-queue-pop q . opt-args)
+  (let* ((timeout (if (pair? opt-args) (car opt-args) 30000))
+         (deadline (+ (monotonic-ms) timeout)))
+    (let loop ()
+      (let ((job (pg-queue-claim q)))
+        (if job
+            job
+            (let ((left (- deadline (monotonic-ms))))
+              (if (<= left 0)
+                  #f
+                  (begin
+                    ; re-check at least once a second: NOTIFY is only a hint
+                    (pg-wait-notification (qref q 'conn) (min left 1000))
+                    (loop)))))))))
+
+(define (pg-queue-ack q id)
+  (let ((r (pg-execute (qref q 'conn)
+                       (string-append "DELETE FROM " (qref q 'qt) " WHERE id = $1")
+                       (list id))))
+    (string=? (pg-tag r) "DELETE 1")))
+
+(define (pg-queue-fail q id . opt-args)
+  (let ((delay (if (pair? opt-args) (car opt-args) 0)))
+    (pg-execute (qref q 'conn)
+                (string-append
+                 "UPDATE " (qref q 'qt)
+                 " SET state = CASE WHEN attempts >= $2 THEN 'failed' ELSE 'ready' END,"
+                 " run_at = now() + make_interval(secs => $3::float8 / 1000.0),"
+                 " updated_at = now() WHERE id = $1")
+                (list id (qref q 'max-attempts) delay))
+    (pg-notify (qref q 'conn) (qref q 'channel) (number->string id))
+    #t))
+
+(define (pg-queue-count q)
+  (car (car (pg-rows (pg-execute (qref q 'conn)
+                                 (string-append "SELECT count(*)::int FROM " (qref q 'qt)
+                                                " WHERE state = 'ready' AND run_at <= now()")
+                                 (list))))))
+
+(define (pg-queue-close q)
+  (pg-unlisten (qref q 'conn) (qref q 'channel))
+  #t)

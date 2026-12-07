@@ -1,0 +1,99 @@
+; aura-pg/migrate — ordered SQL migrations with checksums (aura-pg#13)
+;
+;   (pg-migrate conn dir [opts]) → list of newly applied versions
+;   (pg-migrate-status conn dir [opts]) → ((version . "applied"|"pending"|"changed") ...)
+;
+; Files are the *.sql entries of dir, applied in name order (001_init.sql,
+; 002_more.sql, ...). The version is the file name. A session-level advisory
+; lock (5705, 13) serializes concurrent runners. Each migration runs in one
+; transaction together with its ledger INSERT, so a failure rolls back both.
+; An applied file whose SHA-256 changed is an error; the ledger is never
+; rewritten. Files may contain several statements; they must not contain
+; their own BEGIN/COMMIT (and CREATE INDEX CONCURRENTLY cannot run inside
+; the transaction this runner uses).
+;
+; opts:
+;   (table . "aura_pg_migrations")  ledger table (simple name, default shown)
+;
+; The ledger: (version text primary key, checksum text, applied_at timestamptz).
+
+(require "std/crypto" all:)
+(require "std/fs" all:)
+(require "std/string" all:)
+(require "aura-pg/client" all:)
+
+(export pg-migrate pg-migrate-status)
+
+(define (opt opts key default)
+  (let ((hit (assoc key opts))) (if hit (cdr hit) default)))
+
+(define (sql-files dir)
+  (sort (filter (lambda (f) (string-suffix? f ".sql")) (dir-files dir)) string<?))
+
+(define (checksum text) (bytes->hex (sha256 (string->bytes text))))
+
+(define (ledger-table opts) (pg-quote-ident (opt opts 'table "aura_pg_migrations")))
+
+(define (ensure-ledger conn table)
+  (pg-query conn
+            (string-append "CREATE TABLE IF NOT EXISTS " table
+                           " (version text PRIMARY KEY, checksum text NOT NULL,"
+                           " applied_at timestamptz NOT NULL DEFAULT now())")))
+
+; version → checksum, from the ledger
+(define (applied-map conn table)
+  (let ((r (car (pg-query conn (string-append "SELECT version, checksum FROM " table)))))
+    (map (lambda (row) (cons (car row) (cadr row))) (pg-rows r))))
+
+(define (with-lock conn thunk)
+  (pg-query conn "SELECT pg_advisory_lock(5705, 13)")
+  (try
+   (let ((v (thunk)))
+     (pg-query conn "SELECT pg_advisory_unlock(5705, 13)")
+     v)
+   (catch (e)
+     (try (pg-query conn "SELECT pg_advisory_unlock(5705, 13)") (catch (x) #f))
+     (raise e))))
+
+(define (pg-migrate conn dir . opt-args)
+  (let ((opts (if (pair? opt-args) (car opt-args) (list))))
+    (with-lock conn
+      (lambda ()
+        (let ((table (ledger-table opts)))
+          (ensure-ledger conn table)
+          (let ((applied (applied-map conn table))
+                (done (list)))
+            (for-each
+             (lambda (file)
+               (let* ((sql (file-read (path-join dir file)))
+                      (sum (checksum sql))
+                      (have (assoc file applied)))
+                 (cond
+                  (have
+                   (unless (string=? (cdr have) sum)
+                     (error (string-append "pg: migration checksum changed: " file))))
+                  (else
+                   (pg-transaction conn
+                     (lambda ()
+                       (pg-query conn sql)
+                       (pg-execute conn
+                                   (string-append "INSERT INTO " table
+                                                  " (version, checksum) VALUES ($1, $2)")
+                                   (list file sum))))
+                   (set! applied (cons (cons file sum) applied))
+                   (set! done (cons file done))))))
+             (sql-files dir))
+            (reverse done)))))))
+
+(define (pg-migrate-status conn dir . opt-args)
+  (let ((opts (if (pair? opt-args) (car opt-args) (list))))
+    (let ((table (ledger-table opts)))
+      (ensure-ledger conn table)
+      (let ((applied (applied-map conn table)))
+        (map (lambda (file)
+               (let ((have (assoc file applied)))
+                 (cond ((not have) (cons file "pending"))
+                       ((string=? (cdr have) (checksum (file-read (path-join dir file))))
+                        (cons file "applied"))
+                       (else (cons file "changed")))))
+             (sql-files dir))))))

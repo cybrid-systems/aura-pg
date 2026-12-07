@@ -7,6 +7,9 @@
 (69 0 0 0 9 0 0 0 0 0)
 -1
 -2
+(100 0 0 0 6 97 98)
+(99 0 0 0 4)
+(102 0 0 0 7 110 111 0)
 ((type . auth-ok))
 ((type . parameter-status) (name . "server_version") (value . "17.0"))
 ((type . backend-key) (pid . 1234) (secret . 5678))
@@ -16,6 +19,10 @@
 ((type . command-complete) (tag . "SELECT 1"))
 ((type . error) (severity . "ERROR") (code . "42P01") (message . "relation \"t\" does not exist"))
 ((type . notification) (pid . 99) (channel . "jobs") (payload . "hello"))
+((type . copy-in) (format . 0) (columns 0 1))
+((type . copy-data) (data . "AB"))
+((type . copy-done))
+((type . copy-out) (format . 0) (columns 0))
 ((type . auth-sasl) (mechanisms "SCRAM-SHA-256"))
 #f
 #f

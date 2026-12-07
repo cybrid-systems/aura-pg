@@ -7,6 +7,14 @@ TLS 与连接池加固（aura-pg#11、#12）：
 - 可选 `aura-pg/tls`：`pg-connect-tls` 发 SSLRequest 后经 aura-tls（OpenSSL 3）握手，启动与 SCRAM 全在 TLS 上；默认校验证书链与主机名，服务端 `N` 默认报错，`verify . #f` / `allow-plaintext` 可显式放宽。明文 `pg-connect` 默认路径不变。
 - CI 新增 `postgres-tls`：`ssl=on` 的 PostgreSQL 17 上跑明文 + TLS 集成测试（含错误 CA、主机名不匹配、TLS 池）。
 
+COPY、迁移、读写路由与队列（aura-pg#13）：
+
+- `pg-copy-in` / `pg-copy-in-start`（send/end/fail）/ `pg-copy-out` / `pg-copy-out-stream`：COPY FROM STDIN 与 COPY TO STDOUT，流式回调，错误后连接仍可用。
+- `aura-pg/migrate`：目录内 `*.sql` 按名顺序、单事务、SHA-256 校验和、`aura_pg_migrations` 账本、`pg_advisory_lock(5705, 13)` 串行化；`pg-migrate-status`。
+- `aura-pg/router`：主库 + 读副本池，读轮转并包 `BEGIN READ ONLY`，副本失效回退主库（只读），`25006` 不透传为写；写只走主库。
+- `aura-pg/queue`：表 + `LISTEN/NOTIFY` + `FOR UPDATE SKIP LOCKED`；push/pop/ack/fail（延迟重试、max-attempts）、count。
+- 测试：wire 夹具覆盖 COPY 消息；集成测试覆盖 COPY 错误恢复、迁移顺序/校验和/失败回滚、路由轮转/只读/死副本回退、队列唤醒/重试/多消费者不重领。
+
 连接池加固与预编译语句缓存（aura-pg#11）：
 
 - `pg-pool-open` 第三个参数可为选项 alist：`wait-ms`、`idle-ms`、`max-lifetime-ms`、`health-check`（默认开）、`health-check-ms`。空闲/过期连接在借出前关闭重建，容量不超过 size；`pg-pool-maintain` 立即清理空闲、过期或已断开的连接。

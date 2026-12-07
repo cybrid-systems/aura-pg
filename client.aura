@@ -19,6 +19,10 @@
 ;   (pg-prepare conn name sql) (pg-execute-prepared conn name params ['binary])
 ;   (pg-deallocate conn name) (pg-deallocate-all conn)
 ;   (pg-ping conn [timeout-ms])    → #t (empty query; closes on timeout)
+;   (pg-copy-in conn sql chunks)   → tag (COPY ... FROM STDIN; chunks bytes/strings)
+;   (pg-copy-in-start conn sql)    → sender; pg-copy-send/end/fail
+;   (pg-copy-out conn sql)         → bytes (COPY ... TO STDOUT)
+;   (pg-copy-out-stream conn sql proc) → tag; proc gets each CopyData chunk
 ;   (pg-rows result) (pg-columns result) (pg-tag result) (pg-row-alists result)
 ;   (pg-transaction conn thunk)    → BEGIN; thunk; COMMIT (ROLLBACK and re-raise
 ;                                    on error)
@@ -49,6 +53,8 @@
         pg-query pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
         pg-ping pg-prepare pg-deallocate pg-deallocate-all
         pg-execute-prepared pg-execute-cached
+        pg-copy-in pg-copy-in-start pg-copy-send pg-copy-end pg-copy-fail
+        pg-copy-out pg-copy-out-stream
         pg-transaction pg-listen pg-unlisten pg-notify
         pg-wait-notification pg-take-notifications
         pg-parameter pg-backend-pid pg-status pg-last-error pg-close pg-closed?
@@ -443,6 +449,92 @@
                (try (pg-deallocate conn name) (catch (e) #f))
                (loop #t))
               (else (raise failed)))))))
+
+; ── COPY (aura-pg#13) ───────────────────────────────────────────────
+
+(define (copy-chunk b) (if (bytes? b) b (string->bytes b)))
+
+; read to ReadyForQuery after CopyDone/CopyFail; returns the tag or raises
+(define (copy-finish conn)
+  (let loop ((tag #f) (err #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'command-complete) (loop (pg-field m 'tag) err))
+            ((eq? t 'error) (loop tag m))
+            ((eq? t 'ready)
+             (cond (err (conn 'set-error err) (error (pg-error-message err)))
+                   (else tag)))
+            (else (loop tag err))))))
+
+(define (make-copy-sender conn)
+  (list (cons 'send (lambda (b)
+                      (conn 'send (pg-copy-data-message (copy-chunk b)))
+                      #t))
+        (cons 'end (lambda () (conn 'send (pg-copy-done-message)) (copy-finish conn)))
+        (cons 'fail (lambda (message)
+                      (conn 'send (pg-copy-fail-message message))
+                      (copy-finish conn)))))
+
+(define (pg-copy-in-start conn sql)
+  (conn 'send (pg-query-message sql))
+  (let loop ((err #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'copy-in)
+             (if err
+                 (begin (conn 'set-error err) (error (pg-error-message err)))
+                 (make-copy-sender conn)))
+            ((eq? t 'error) (loop m))
+            ((eq? t 'ready)
+             (cond (err (conn 'set-error err) (error (pg-error-message err)))
+                   (else (error "pg: not a COPY FROM STDIN statement"))))
+            (else (loop err))))))
+
+(define (pg-copy-send sender b) ((cdr (assq 'send sender)) b))
+(define (pg-copy-end sender) ((cdr (assq 'end sender))))
+(define (pg-copy-fail sender message) ((cdr (assq 'fail sender)) message))
+
+(define (pg-copy-in conn sql chunks)
+  (let ((sender (pg-copy-in-start conn sql)))
+    (for-each (lambda (b) (pg-copy-send sender b)) chunks)
+    (pg-copy-end sender)))
+
+(define (pg-copy-out conn sql)
+  (conn 'send (pg-query-message sql))
+  (let loop ((seen #f) (chunks (list)) (err #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'copy-out) (loop #t chunks err))
+            ((eq? t 'copy-data) (loop seen (cons (pg-field m 'data) chunks) err))
+            ((eq? t 'copy-done) (loop seen chunks err))
+            ((eq? t 'command-complete) (loop seen chunks err))
+            ((eq? t 'error) (loop seen chunks m))
+            ((eq? t 'ready)
+             (cond (err (conn 'set-error err) (error (pg-error-message err)))
+                   ((not seen) (error "pg: not a COPY TO STDOUT statement"))
+                   ((null? chunks) (make-bytes 0 0))
+                   (else (apply bytes-append (reverse chunks)))))
+            (else (loop seen chunks err))))))
+
+; stream each CopyData chunk to proc; returns the CommandComplete tag
+(define (pg-copy-out-stream conn sql proc)
+  (conn 'send (pg-query-message sql))
+  (let loop ((seen #f) (tag #f) (err #f) (failed #f))
+    (let* ((m (conn 'next)) (t (mtype m)))
+      (cond ((eq? t 'copy-out) (loop #t tag err failed))
+            ((eq? t 'copy-data)
+             (unless (or err failed)
+               (let ((caught #f))
+                 (try (proc (pg-field m 'data))
+                      (catch (e) (set! caught (keep-error e))))
+                 (when caught (set! failed caught))))
+             (loop seen tag err failed))
+            ((eq? t 'copy-done) (loop seen tag err failed))
+            ((eq? t 'command-complete) (loop seen (pg-field m 'tag) err failed))
+            ((eq? t 'error) (loop seen tag m failed))
+            ((eq? t 'ready)
+             (cond (failed (raise failed))
+                   (err (conn 'set-error err) (error (pg-error-message err)))
+                   ((not seen) (error "pg: not a COPY TO STDOUT statement"))
+                   (else tag)))
+            (else (loop seen tag err failed))))))
 
 ; ── transactions ────────────────────────────────────────────────────
 

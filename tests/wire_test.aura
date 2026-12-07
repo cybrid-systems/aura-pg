@@ -11,6 +11,9 @@
 (display (bytes->list (pg-execute-message "" 0))) (newline)
 (display (pg-read-int32 (pg-u8-list->bytes (pg-int32 -1)) 0)) (newline)
 (display (pg-read-int16 (pg-u8-list->bytes (pg-int16 -2)) 0)) (newline)
+(display (bytes->list (pg-copy-data-message (string->bytes "ab")))) (newline)
+(display (bytes->list (pg-copy-done-message))) (newline)
+(display (bytes->list (pg-copy-fail-message "no"))) (newline)
 
 ; backend decoding: a canned server stream
 (define (msg type body) (pg-message type body))
@@ -30,6 +33,10 @@
                     (list (char->integer #\M)) (pg-cstring "relation \"t\" does not exist")
                     (list 0)))
    (msg #\A (append (pg-int32 99) (pg-cstring "jobs") (pg-cstring "hello")))
+   (msg #\G (append (list 0) (pg-int16 2) (pg-int16 0) (pg-int16 1)))
+   (msg #\d (list 65 66))
+   (msg #\c (list))
+   (msg #\H (append (list 0) (pg-int16 1) (pg-int16 0)))
    (msg #\R (append (pg-int32 10) (pg-cstring "SCRAM-SHA-256") (list 0)))))
 
 (define (walk off)

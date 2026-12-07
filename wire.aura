@@ -29,7 +29,8 @@
         pg-sasl-initial-response pg-sasl-response pg-query-message
         pg-parse-message pg-bind-message pg-describe-message
         pg-execute-message pg-sync-message pg-flush-message
-        pg-close-message pg-terminate-message pg-param->text
+        pg-close-message pg-terminate-message pg-copy-data-message
+        pg-copy-done-message pg-copy-fail-message pg-param->text
         pg-split-message pg-decode-message pg-field
         pg-protocol-version)
 
@@ -151,6 +152,10 @@
 (define (pg-close-message kind name)
   (pg-message #\C (cons (kind-byte kind) (pg-cstring name))))
 
+(define (pg-copy-data-message data) (pg-message #\d (bytes->list data)))
+(define (pg-copy-done-message) (pg-message #\c (list)))
+(define (pg-copy-fail-message message) (pg-message #\f (pg-cstring message)))
+
 ; ── backend messages ────────────────────────────────────────────────
 
 (define (pg-split-message buf off)
@@ -236,6 +241,13 @@
         (decode-error-fields body (cdr s)
                              (cons (cons (error-code->key (bytes-ref body off)) (car s)) acc)))))
 
+(define (decode-copy-response kind body)
+  (let ((fmt (bytes-ref body 0)) (n (pg-read-int16 body 1)))
+    (list (cons 'type kind) (cons 'format fmt)
+          (cons 'columns (let loop ((i 0) (acc (list)))
+                           (if (= i n) (reverse acc)
+                               (loop (+ i 1) (cons (pg-read-int16 body (+ 3 (* 2 i))) acc))))))))
+
 (define (pg-decode-message type body)
   (cond
    ((char=? type #\R) (decode-auth body))
@@ -268,6 +280,12 @@
             (cons 'oids (let loop ((i 0) (acc (list)))
                           (if (= i n) (reverse acc)
                               (loop (+ i 1) (cons (pg-read-int32 body (+ 2 (* 4 i))) acc))))))))
+   ((char=? type #\G) (decode-copy-response 'copy-in body))
+   ((char=? type #\H) (decode-copy-response 'copy-out body))
+   ((char=? type #\W) (decode-copy-response 'copy-both body))
+   ((char=? type #\d) (list (cons 'type 'copy-data) (cons 'data body)))
+   ((char=? type #\c) (list (cons 'type 'copy-done)))
+   ((char=? type #\f) (cons (cons 'type 'copy-fail) (decode-error-fields body 0 (list))))
    ((char=? type #\1) (list (cons 'type 'parse-complete)))
    ((char=? type #\2) (list (cons 'type 'bind-complete)))
    ((char=? type #\3) (list (cons 'type 'close-complete)))
