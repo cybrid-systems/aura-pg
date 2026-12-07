@@ -13,6 +13,12 @@
 ;                                    text; 'binary asks for binary columns, decoded by
 ;                                    pg-decode-binary, which raises on a type it does
 ;                                    not know)
+;   (pg-execute-cached conn sql params ['binary]) → like pg-execute, but the
+;                                    Parse result is cached per connection; an
+;                                    invalidated plan is reparsed and retried
+;   (pg-prepare conn name sql) (pg-execute-prepared conn name params ['binary])
+;   (pg-deallocate conn name) (pg-deallocate-all conn)
+;   (pg-ping conn [timeout-ms])    → #t (empty query; closes on timeout)
 ;   (pg-rows result) (pg-columns result) (pg-tag result) (pg-row-alists result)
 ;   (pg-transaction conn thunk)    → BEGIN; thunk; COMMIT (ROLLBACK and re-raise
 ;                                    on error)
@@ -41,6 +47,8 @@
 
 (export pg-connect pg-connect-transport pg-tcp-transport
         pg-query pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
+        pg-ping pg-prepare pg-deallocate pg-deallocate-all
+        pg-execute-prepared pg-execute-cached
         pg-transaction pg-listen pg-unlisten pg-notify
         pg-wait-notification pg-take-notifications
         pg-parameter pg-backend-pid pg-status pg-last-error pg-close pg-closed?
@@ -88,6 +96,8 @@
         (status "I")
         (notes (list))          ; newest first
         (last-error #f)
+        (stmt-cache (list))     ; sql text → named statement (aura-pg#11)
+        (stmt-n 0)
         (closed #f))
     (define (fill! ms)
       (let ((chunk (recv ms)))
@@ -157,6 +167,24 @@
                                (if (eq? (fill! #f) 'timeout)
                                    (error "pg: timed out waiting for the server")
                                    (loop acc))))))))))
+            ; aura-pg#11: prepared statement names are per connection; the
+            ; cache maps SQL text → name so a repeat executes without Parse.
+            ((eq? op 'cache-get)
+             (let ((hit (assoc (car args) stmt-cache))) (if hit (cdr hit) #f)))
+            ((eq? op 'cache-put)
+             (set! stmt-cache (cons (cons (car args) (cadr args)) stmt-cache))
+             (cadr args))
+            ((eq? op 'cache-remove)
+             (set! stmt-cache
+                   (let loop ((al stmt-cache) (acc (list)))
+                     (cond ((null? al) (reverse acc))
+                           ((equal? (caar al) (car args)) (loop (cdr al) acc))
+                           (else (loop (cdr al) (cons (car al) acc)))))))
+            ((eq? op 'cache-clear) (set! stmt-cache (list)))
+            ((eq? op 'cache-size) (length stmt-cache))
+            ((eq? op 'new-stmt-name)
+             (set! stmt-n (+ stmt-n 1))
+             (string-append "aura_pg_stmt_" (number->string stmt-n)))
             ((eq? op 'set-error) (set! last-error (car args)))
             ((eq? op 'last-error) last-error)
             ((eq? op 'closed?) closed)
@@ -317,15 +345,86 @@
   (conn 'send (pg-query-message sql))
   (collect conn))
 
+(define (binary-opt? opts)
+  (and (pair? opts) (eq? (car opts) 'binary)))
+
 (define (pg-execute conn sql params . opts)
   (conn 'send (bytes-append (pg-parse-message "" sql (list))
-                            (pg-bind-message "" "" params
-                                             (if (and (pair? opts) (eq? (car opts) 'binary)) 1 0))
+                            (pg-bind-message "" "" params (if (binary-opt? opts) 1 0))
                             (pg-describe-message 'portal "")
                             (pg-execute-message "" 0)
                             (pg-sync-message)))
   (let ((results (collect conn)))
     (if (null? results) (make-result (list) (list) "") (car results))))
+
+; ── health check and prepared statements (aura-pg#11) ───────────────
+
+; Empty simple query: one round trip, no rows. On an optional timeout
+; the connection is closed (the reply may be half-read) and this raises.
+(define (pg-ping conn . opts)
+  (conn 'send (pg-query-message ""))
+  (let ((deadline (if (pair? opts) (car opts) #f)))
+    (let loop ()
+      (let ((m (conn 'next deadline)))
+        (cond ((eq? m 'timeout)
+               (try (conn 'close) (catch (e) #f))
+               (error "pg: ping timed out"))
+              ((eq? (mtype m) 'ready) #t)
+              ((eq? (mtype m) 'error) (conn 'set-error m) (error (pg-error-message m)))
+              (else (loop)))))))
+
+(define (pg-prepare conn name sql)
+  (conn 'send (bytes-append (pg-parse-message name sql (list)) (pg-sync-message)))
+  (collect conn)
+  name)
+
+(define (pg-deallocate conn name)
+  (pg-query conn (string-append "DEALLOCATE " name))
+  #t)
+
+(define (pg-deallocate-all conn)
+  (conn 'cache-clear)
+  (pg-query conn "DEALLOCATE ALL")
+  #t)
+
+(define (pg-execute-prepared conn name params . opts)
+  (conn 'send (bytes-append (pg-bind-message "" name params (if (binary-opt? opts) 1 0))
+                            (pg-describe-message 'portal "")
+                            (pg-execute-message "" 0)
+                            (pg-sync-message)))
+  (let ((results (collect conn)))
+    (if (null? results) (make-result (list) (list) "") (car results))))
+
+; A cached plan is invalid when its result type changed (0A000) or the
+; server no longer has the statement, e.g. after DEALLOCATE ALL (26000).
+(define (prepared-retryable? conn)
+  (let ((e (pg-last-error conn)))
+    (and (not (conn 'closed?))
+         (string=? (pg-status conn) "I")
+         e
+         (let ((code (pg-field e 'code)))
+           (or (string=? code "0A000") (string=? code "26000"))))))
+
+; Execute sql through a named statement, parsing it only the first time.
+; On an invalidated plan, deallocate it and retry once with a fresh Parse.
+(define (pg-execute-cached conn sql params . opts)
+  (let loop ((retried #f))
+    (let ((name (or (conn 'cache-get sql)
+                    (let ((n (conn 'new-stmt-name)))
+                      (pg-prepare conn n sql)
+                      (conn 'cache-put sql n)
+                      n))))
+      (conn 'set-error #f)
+      (let ((failed #f) (value #f))
+        (set! value (try (pg-execute-prepared conn name params
+                                              (if (binary-opt? opts) 'binary 'text))
+                         (catch (e) (set! failed (keep-error e)) #f)))
+        (cond ((not failed) value)
+              ((and (not retried) (prepared-retryable? conn))
+               (conn 'cache-remove sql)
+               (try (pg-deallocate conn name) (catch (e) #f))
+               (loop #t))
+              (else (raise failed)))))))
 
 ; ── transactions ────────────────────────────────────────────────────
 

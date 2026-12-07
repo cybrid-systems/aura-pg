@@ -1,5 +1,13 @@
 # Changelog
 
+## 未发布
+
+连接池加固与预编译语句缓存（aura-pg#11）：
+
+- `pg-pool-open` 第三个参数可为选项 alist：`wait-ms`、`idle-ms`、`max-lifetime-ms`、`health-check`（默认开）、`health-check-ms`。空闲/过期连接在借出前关闭重建，容量不超过 size；`pg-pool-maintain` 立即清理空闲、过期或已断开的连接。
+- 归还时校验连接状态；借出复用连接前用空查询 `pg-ping` 探活，死连接关闭重建。
+- `pg-execute-cached` 按连接缓存 Parse 结果（同一 SQL 第二遍起不再 Parse），计划失效（`0A000` / `26000`）时清缓存重 Parse 并重试一次；另有 `pg-prepare`、`pg-execute-prepared`、`pg-deallocate`、`pg-deallocate-all`、`pg-ping`。
+
 ## 0.1.0（2026-12-06）
 
 范围：明文与 SCRAM-SHA-256 认证，不含 TLS。

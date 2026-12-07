@@ -36,7 +36,32 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
 (pg-with-connection pool (lambda (c) (pg-rows (pg-execute c "SELECT 1" (list)))))
 ```
 
-连接池可以被多个 fiber 共用：空闲槽位放在 buffered channel 里，同时存在的连接不超过 size；池耗尽时 `pg-pool-acquire` 用 `fiber:sleep` 轮询等待（默认 30 秒，`pg-pool-open` 第三个参数可改），超时报 `pg: pool exhausted`。一个连接对象同一时刻只给一个 fiber 用。
+连接池可以被多个 fiber 共用：空闲槽位放在 buffered channel 里，同时存在的连接不超过 size；池耗尽时 `pg-pool-acquire` 用 `fiber:sleep` 轮询等待（默认 30 秒），超时报 `pg: pool exhausted`。一个连接对象同一时刻只给一个 fiber 用。
+
+第三个参数可以是等待毫秒数，也可以是一个选项 alist：
+
+```scheme
+(define pool (pg-pool-open 8 connect
+  '((wait-ms . 30000)          ; 借出等待，默认 30 s
+    (idle-ms . 60000)          ; 空闲超过 60 s 的连接借出前关闭重建
+    (max-lifetime-ms . 1800000); 连接存活上限 30 min
+    (health-check . #t)        ; 复用前 ping（默认开）
+    (health-check-ms . 5000))))
+(pg-pool-maintain pool)        ; 顺手关掉已空闲/过期/已断开的空闲连接
+```
+
+池没有后台 fiber：空闲超时和存活上限在下次借出或 `pg-pool-maintain` 时生效。归还时不是 idle（事务中或失败事务后）或已关闭的连接会直接关掉，槽位下次借出时重连。`pg-ping` 可单独用来做健康检查（空查询，可选超时毫秒）。
+
+扩展查询可以按连接缓存 Parse 结果：同一 SQL 第二次起只发 Bind/Describe/Execute/Sync，不再 Parse。
+
+```scheme
+(pg-execute-cached c "SELECT id, name FROM users WHERE id = $1" (list 42))
+;; binary 结果： (pg-execute-cached c sql params 'binary)
+```
+
+缓存命中后如果服务端说计划失效（如 `ALTER TABLE` 改了结果类型，SQLSTATE `0A000`，或语句被 `DEALLOCATE`，`26000`），会清掉该条缓存、重新 Parse 并重试一次。`pg-prepare` / `pg-execute-prepared` / `pg-deallocate` 用于手动管理命名语句。
+
+参数类型在第一次 Parse 时由服务端推断，之后同一 SQL 的调用沿用该类型；参数类型会变时请写显式 cast（如 `$1::text`），或改用每次重 Parse 的 `pg-execute`。
 
 本包声明 `capabilities = ["network"]`，应用不授予 network 时连接会被拒（`effect-denied`）。
 
@@ -44,8 +69,8 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
 
 | 模块 | 内容 |
 |---|---|
-| `aura-pg/client` | 连接、认证、查询、事务、LISTEN/NOTIFY |
-| `aura-pg/pool` | 固定大小连接池，可跨 fiber 共用 |
+| `aura-pg/client` | 连接、认证、查询、事务、LISTEN/NOTIFY、ping、预编译语句缓存 |
+| `aura-pg/pool` | 固定大小连接池，可跨 fiber 共用；借出等待、空闲/存活上限、借出前健康检查 |
 | `aura-pg/wire` | 消息编解码 |
 | `aura-pg/scram` | SCRAM-SHA-256（RFC 5802 / 7677） |
 | `aura-pg/decode` | 列解码。文本格式：bool、整数、浮点、bytea、一维数值数组，其余为字符串。二进制格式：bool、int2/4/8、float4/8、文本类、jsonb、bytea、date、timestamp(tz)、uuid、一维 int4/int8/float4/float8 数组（pgvector 请转成 `float4[]`），其他类型报 `pg: binary decode unsupported for type oid N`。NULL 为 `'null` |
@@ -81,15 +106,15 @@ CI（`.github/workflows/ci.yml`）：一个无服务 job 只跑夹具；另外�
 
 ## 现状与限制
 
-- 1 万行 × 8 列（int4、int8、text、float8、bool、timestamp、bytea、float4[]），本机 PG 17，解释器（Aura main ab9f0566a）：
+- 1 万行 × 8 列（int4、int8、text、float8、bool、timestamp、bytea、float4[]），本机 PG 17.12，解释器（Aura dev cfa89cd）：
 
   | 路径 | 查询端到端 | 只算解码 |
   |---|---|---|
-  | 纯 Aura，文本格式 | 5.2 s | — |
-  | 纯 Aura，二进制格式 | 13.1 s | 10.7 s |
-  | 原生解码（pg-native），二进制格式 | 58–130 ms | 14–24 ms |
+  | 纯 Aura，文本格式 | 2.3 s | — |
+  | 纯 Aura，二进制格式 | 5.4 s | 5.4 s |
+  | 原生解码（pg-native），二进制格式 | 17–22 ms | 1–2 ms |
 
-  原生解码离 3 ms 的目标还差约 5–8 倍：callgrind 里每行约 1.2 万条指令几乎都在 host 侧逐值构造 Aura 值（`make_list` 每个 pair 约 560 条，`make_string` 约 1.2k），见 aura#5856。
+  原生解码达到 3 ms 目标（best-of-5，两次 1–2 ms），结果与纯 Aura 解码逐值相同。此前的瓶颈是 host 逐值构造 Aura 值（aura#5856），经 `make_rows_typed`、日期文本缓存与 DataRow 预扫后降到约 2.6k Ir/行。
 - 在 Aura 修复 aura#5839 之前，包里在 catch 中先复制错误消息再清理。
 - `--jit` 暂时解析不到包内自名 require（aura#5840），会退回解释器，结果不变。
 - 非目标：COPY、主备切换、迁移、TLS（等 aura-tls）。

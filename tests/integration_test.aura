@@ -43,6 +43,16 @@
 (check "error raised" (and (string? e1) (string-contains? e1 "42P01")))
 (check "last-error sqlstate" (string=? (cdr (assq 'code (pg-last-error c))) "42P01"))
 (check "usable after error" (= (car (car (pg-rows (pg-execute c "SELECT $1::int" (list 7))))) 7))
+(check "ping" (pg-ping c))
+
+; prepared statement cache: same SQL parses once; a changed result type
+; invalidates the cached plan and retries with a fresh Parse
+(check "cached execute" (= (car (car (pg-rows (pg-execute-cached c "SELECT $1::int + 1" (list 1))))) 2))
+(check "cached execute repeat" (= (car (car (pg-rows (pg-execute-cached c "SELECT $1::int + 1" (list 2))))) 3))
+(pg-query c "CREATE TEMP TABLE aura_pg_cached (x int)")
+(pg-execute-cached c "SELECT * FROM aura_pg_cached" (list))
+(pg-query c "ALTER TABLE aura_pg_cached ADD COLUMN y int")
+(check "cached plan invalidated" (= (length (pg-columns (pg-execute-cached c "SELECT * FROM aura_pg_cached" (list)))) 2))
 
 ; transactions
 (pg-query c "DROP TABLE IF EXISTS aura_pg_t; CREATE TABLE aura_pg_t (id int primary key, name text)")
@@ -137,6 +147,41 @@
 (pg-pool-release pool k2)
 (check "pool stats" (equal? (pg-pool-stats pool) (list (cons 'size 2) (cons 'open 1))))
 (pg-pool-close pool)
+
+;; pool idle timeout: maintain closes it, the next acquire reconnects
+(define ip (pg-pool-open 1 connect '((idle-ms . 20) (health-check . #f))))
+(define ic (pg-pool-acquire ip))
+(define ipid (pg-backend-pid (pg-lease-conn ic)))
+(pg-pool-release ip ic)
+(fiber:sleep 40)
+(check "pool maintain closes idle" (= (pg-pool-maintain ip) 1))
+(check "pool idle closed" (= (cdr (assq 'open (pg-pool-stats ip))) 0))
+(define ic2 (pg-pool-acquire ip))
+(check "idle slot reconnects" (not (= (pg-backend-pid (pg-lease-conn ic2)) ipid)))
+(pg-pool-release ip ic2)
+(pg-pool-close ip)
+
+;; pool max lifetime: an old connection is replaced even when still idle
+(define mp (pg-pool-open 1 connect '((max-lifetime-ms . 20) (health-check . #f))))
+(define mc (pg-pool-acquire mp))
+(define mpid (pg-backend-pid (pg-lease-conn mc)))
+(pg-pool-release mp mc)
+(fiber:sleep 40)
+(define mc2 (pg-pool-acquire mp))
+(check "lifetime slot reconnects" (not (= (pg-backend-pid (pg-lease-conn mc2)) mpid)))
+(pg-pool-release mp mc2)
+(pg-pool-close mp)
+
+;; health check: a backend killed while idle is replaced before lending
+(define hp (pg-pool-open 1 connect))
+(define hpid #f)
+(pg-with-connection hp (lambda (cn) (set! hpid (pg-backend-pid cn)) 1))
+(pg-execute c "SELECT pg_terminate_backend($1)" (list hpid))
+(define healed (try (pg-with-connection hp
+                                         (lambda (cn) (car (car (pg-rows (pg-execute cn "SELECT $1::int" (list 7)))))))
+                    (catch (e) e)))
+(check "dead pooled connection replaced" (= healed 7))
+(pg-pool-close hp)
 (pg-close c)
 
 (display (if (= failures 0) "ALL PASSED" (string-append (number->string failures) " FAILED"))) (newline)
