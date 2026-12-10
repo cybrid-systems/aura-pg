@@ -45,7 +45,8 @@ if [ -n "${PGHOST:-}" ]; then
 fi
 
 if [ "${AURA_PG_BENCH:-0}" = 1 ]; then
-    "$AURA" --grant network tests/bench_decode.aura 2>&1 | grep -v '^aura: preset='
+    out=$("$AURA" --grant network tests/bench_decode.aura 2>&1) || fail=1
+    printf '%s\n' "$out" | grep -v '^aura: preset=' || true
     # with the native decoder (aura-pg#7): a throwaway app that depends on
     # aura-pg and pg-native (native/, needs [allow-native]); AURA_PG_EXT
     # defaults to native/libaura_pg_ext.so (build: see README)
@@ -54,8 +55,9 @@ if [ "${AURA_PG_BENCH:-0}" = 1 ]; then
     APP=$(mktemp -d "${TMPDIR:-/tmp}/pg-bench.XXXXXX")
     printf '[package]\nname = "pg-bench"\nversion = "0.0.0"\n\n[allow-native]\npg-native = true\n' > "$APP/aura.toml"
     cp tests/bench_body.aura tests/bench_native.aura "$APP/"
-    ( cd "$APP" && "$AURA" add aura-pg --path "$ROOT" >/dev/null && "$AURA" add pg-native --path "$ROOT/native" >/dev/null &&
-      "$AURA" run --grant network,ffi bench_native.aura 2>&1 | grep -v '^aura: \(preset\|project\)=' )
+    out=$( cd "$APP" && "$AURA" add aura-pg --path "$ROOT" >/dev/null && "$AURA" add pg-native --path "$ROOT/native" >/dev/null &&
+      "$AURA" run --grant network,ffi bench_native.aura 2>&1 ) || fail=1
+    printf '%s\n' "$out" | grep -v '^aura: \(preset\|project\)=' || true
     rm -rf "$APP"
   fi
 fi

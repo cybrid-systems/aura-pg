@@ -17,8 +17,16 @@
  * string without the version byte; bytea → bytes; date → "YYYY-MM-DD";
  * timestamp → "YYYY-MM-DD HH:MM:SS[.ffffff]" (trailing zeros trimmed);
  * timestamptz → the same + "+00"; uuid → canonical text; one-dimensional
- * int4[]/int8[]/float4[]/float8[] → vector. A malformed row or an
+ * int4[]/int8[]/float4[]/float8[] → vector. pgvector `vector` (int16 dim,
+ * int16 unused 0, then dim big-endian float32s) decodes the same way once
+ * set_vector_oid has registered that database's OID: the floats land in the
+ * typed-cell float arena and make_rows_typed builds the vector in one host
+ * call, the same path as float4[] with no NULLs. A malformed row or an
  * unsupported OID returns an error value; the caller falls back to Aura.
+ *
+ *   set_vector_oid (Int) -> Int
+ *     remember a pg_type OID that decode_rows should treat as pgvector.
+ *     Several OIDs can be registered (different databases). Not pure.
  *
  *   cc -std=c11 -O2 -shared -fPIC -I <aura>/include -I <aura>/lib pg_ext.c -o libaura_pg_ext.so
  */
@@ -62,7 +70,23 @@ static aura_v int8_value(int64_t v) {
     return g_host->make_float((double)v);
 }
 
+/* pgvector OIDs are assigned when the extension is created, so they are
+ * not in the builtin switch. Empty unless set_vector_oid is called. */
+enum { MAX_VECTOR_OIDS = 16 };
+static uint32_t g_vector_oids[MAX_VECTOR_OIDS];
+static int g_nvec;
+
+static int is_vector_oid(uint32_t oid) {
+    int i;
+    for (i = 0; i < g_nvec; ++i)
+        if (g_vector_oids[i] == oid)
+            return 1;
+    return 0;
+}
+
 static int is_supported(uint32_t oid) {
+    if (g_nvec != 0 && is_vector_oid(oid))
+        return 1;
     switch (oid) {
     case 16: case 17: case 19: case 20: case 21: case 23: case 25: case 26: case 114:
     case 700: case 701: case 1007: case 1016: case 1021: case 1022: case 1042: case 1043:
@@ -212,9 +236,43 @@ static aura_v array_value(decoder* dc, const uint8_t* p, int32_t len, uint32_t o
     return result;
 }
 
+/* pgvector binary: int16 dim, int16 unused=0, float32[dim] big-endian. */
+static int vector_layout(const uint8_t* p, int32_t len, int* dim_out) {
+    int dim, unused;
+    if (len < 4)
+        return 0;
+    dim = rd_s16(p);
+    unused = rd_s16(p + 2);
+    if (unused != 0 || dim < 1 || dim > 16000)
+        return 0;
+    if ((size_t)len != 4u + (size_t)dim * 4u)
+        return 0;
+    *dim_out = dim;
+    return 1;
+}
+
+static aura_v vector_value(decoder* dc, const uint8_t* p, int32_t len) {
+    int dim, k;
+    aura_v* items;
+    aura_v result;
+    if (!vector_layout(p, len, &dim))
+        return dc->err = "pg: bad binary vector", 0;
+    items = malloc(sizeof *items * (size_t)dim);
+    if (!items)
+        return dc->err = "pg: out of memory", 0;
+    for (k = 0; k < dim; ++k)
+        items[k] = g_host->make_float((double)rd_f32(p + 4 + 4 * (size_t)k));
+    result = g_host->make_vector(items, (size_t)dim);
+    free(items);
+    return result;
+}
+
 static aura_v column_value(decoder* dc, uint32_t oid, const uint8_t* p, int32_t len) {
     char text[64];
     int n;
+    /* g_nvec == 0 on the 10k×8 benchmark, so this does not run there. */
+    if (g_nvec != 0 && is_vector_oid(oid))
+        return vector_value(dc, p, len);
     switch (oid) {
     case 16:
         if (len != 1) break;
@@ -416,6 +474,32 @@ static int arena_text(typed_batch* tb, aura_cell* cell, const char* p, size_t n)
     return 0;
 }
 
+/* pgvector binary into the float arena (one bulk vector, no per-element
+ * make_float). 1 ok, 0 malformed, -1 out of memory. */
+static int arena_vector(typed_batch* tb, aura_cell* cell, const uint8_t* p, int32_t len) {
+    int dim, k;
+    if (!vector_layout(p, len, &dim))
+        return 0;
+    if (tb->nums_len + (size_t)dim > tb->nums_cap) {
+        size_t cap = tb->nums_cap ? tb->nums_cap : 1024;
+        double* grown;
+        while (cap < tb->nums_len + (size_t)dim)
+            cap *= 2;
+        grown = realloc(tb->nums, cap * sizeof *grown);
+        if (!grown)
+            return -1;
+        tb->nums = grown;
+        tb->nums_cap = cap;
+    }
+    for (k = 0; k < dim; ++k)
+        tb->nums[tb->nums_len + (size_t)k] = (double)rd_f32(p + 4 + 4 * (size_t)k);
+    cell->kind = CELL_ARENA | AURA_CELL_FLOATS;
+    cell->len = (uint32_t)dim;
+    cell->u.i = (int64_t)tb->nums_len;
+    tb->nums_len += (size_t)dim;
+    return 1;
+}
+
 /* float4[] / float8[] without NULLs as a FLOATS cell; 1 when it applies. */
 static int arena_floats(typed_batch* tb, aura_cell* cell, const uint8_t* p, int32_t len, uint32_t oid) {
     int32_t ndim, n, k;
@@ -483,6 +567,21 @@ static void cell_value(aura_cell* cell, aura_v v) {
     cell->u.v = v;
 }
 
+/* Out of line so column_cell's hot switch does not grow. 0, or -1. */
+static int column_cell_vector(decoder* dc, typed_batch* tb, aura_cell* cell, uint32_t oid, const uint8_t* p,
+                              int32_t len) {
+    if (g_nvec != 0 && is_vector_oid(oid)) {
+        int vr = arena_vector(tb, cell, p, len);
+        if (vr < 0)
+            return dc->err = "pg: out of memory", -1;
+        if (vr == 0)
+            return dc->err = "pg: bad binary vector", -1;
+        return 0;
+    }
+    dc->err = "pg: binary decode unsupported for type oid";
+    return -1;
+}
+
 /* Same values as column_value, as a typed cell. 0, or -1 with dc->err. */
 static int column_cell(decoder* dc, typed_batch* tb, aura_cell* cell, uint32_t oid, const uint8_t* p,
                        int32_t len) {
@@ -548,8 +647,9 @@ static int column_cell(decoder* dc, typed_batch* tb, aura_cell* cell, uint32_t o
         return 0;
     }
     default:
-        dc->err = "pg: binary decode unsupported for type oid";
-        return -1;
+        /* Known OIDs never land here, so the benchmark's switch stays put.
+         * pgvector is dynamic and only checked on this cold path. */
+        return column_cell_vector(dc, tb, cell, oid, p, len);
     }
     switch (oid) {
     case 1082:
@@ -620,7 +720,19 @@ static aura_v decode_rows_typed(const aura_bytes_view* buf, size_t pos, const ui
             cap = rows;
         tb.text_cap = 2 * body + 64;
         tb.text = malloc(tb.text_cap);
-        tb.nums_cap = body / 8 + 16;
+        /* float4[] is 8 wire bytes per double (length + value). pgvector is
+         * 4. Only the vector case sizes for that; the 10k×8 bench has no
+         * vector OID registered, so it keeps the old body/8 allocation. */
+        {
+            int vec_cols = 0;
+            if (g_nvec != 0) {
+                size_t ci;
+                for (ci = 0; ci < ncols; ++ci)
+                    if (is_vector_oid(oids[ci]))
+                        vec_cols = 1;
+            }
+            tb.nums_cap = (vec_cols ? body / 4 : body / 8) + 16;
+        }
         tb.nums = malloc(tb.nums_cap * sizeof *tb.nums);
         if (!tb.text || !tb.nums) {
             free(tb.text);
@@ -833,6 +945,20 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
     return g_host->make_vector(out, 2);
 }
 
+static aura_v pg_set_vector_oid(const aura_v* args, size_t nargs) {
+    int64_t oid = 0;
+    int i;
+    if (nargs != 1 || g_host->as_int(args[0], &oid) != 0 || oid <= 0 || oid > 0xffffffffLL)
+        return fail("pg: set_vector_oid expects a type oid");
+    for (i = 0; i < g_nvec; ++i)
+        if (g_vector_oids[i] == (uint32_t)oid)
+            return g_host->make_int(oid);
+    if (g_nvec >= MAX_VECTOR_OIDS)
+        return fail("pg: too many vector oids");
+    g_vector_oids[g_nvec++] = (uint32_t)oid;
+    return g_host->make_int(oid);
+}
+
 static aura_v pg_supported(const aura_v* args, size_t nargs) {
     int64_t oid = 0;
     if (nargs != 1 || g_host->as_int(args[0], &oid) != 0 || oid < 0 || oid > 0xffffffffLL)
@@ -859,5 +985,6 @@ int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*))
         return -1; /* needs aura#5841; aura-pg falls back to the Aura decoder */
     publish(reg, "decode_rows", "(Bytes Int Bytes Any) -> Vector", 0, pg_decode_rows);
     publish(reg, "supported", "(Int) -> Int", AURA_EXT_PURE, pg_supported);
+    publish(reg, "set_vector_oid", "(Int) -> Int", 0, pg_set_vector_oid);
     return 0;
 }

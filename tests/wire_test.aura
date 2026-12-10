@@ -1,5 +1,6 @@
 (require "std/bytes" all:)
 (require "aura-pg/wire" all:)
+(require "aura-pg/decode" all:)
 
 ; frontend encodings (byte-exact)
 (display (bytes->list (pg-query-message "SELECT 1"))) (newline)
@@ -55,3 +56,8 @@
 ; incomplete input
 (display (pg-split-message (bytes-slice stream 0 3) 0)) (newline)
 (display (pg-split-message (bytes-slice stream 0 7) 0)) (newline)
+
+; a numeric vector is pgvector text; pg-vector-binary is that column in binary
+(display (pg-param->text #(1.0 -2.5))) (newline)
+(display (bytes->list (pg-bind-message "" "" (list #(1.0 2.0))))) (newline)
+(display (bytes->list (pg-bind-message "" "" (list 7 (pg-vector-binary #(1.5 2.5)))))) (newline)

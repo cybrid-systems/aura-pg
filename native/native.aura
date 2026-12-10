@@ -1,11 +1,13 @@
 ; pg-native/native — loads the optional binary DataRow decoder
 ; (pg_ext.c through aura_ext) for aura-pg (aura-pg#7).
 ;
-;   (pg-native-load [path]) → (decode_rows . supported) | #f
+;   (pg-native-load [path]) → (decode_rows supported [set_vector_oid]) | #f
 ;     path defaults to $AURA_PG_EXT, then native/libaura_pg_ext.so
 ;     (relative to the working directory). #f when the library is missing, fails to load, or the host
-;     predates aura#5841 (aura_ext_init refuses). Hand the result to
-;     aura-pg/decode's pg-install-native!.
+;     predates aura#5841 (aura_ext_init refuses). A library without
+;     set_vector_oid returns the pair (decode_rows . supported). Hand the
+;     result to aura-pg/decode's pg-install-native!. set_vector_oid registers
+;     a database's pgvector OID so decode_rows accepts that column.
 ;
 ; Needs the ffi grant and [allow-native] pg-native = true.
 (require "std/ffi" all:)
@@ -17,8 +19,18 @@
   (let ((e (getenv "AURA_PG_EXT")))
     (if (and e (not (string=? e ""))) e "native/libaura_pg_ext.so")))
 
+; ext:func throws (it does not return an error value) when the library has
+; no symbol of that name. Older libaura_pg_ext.so builds predate set_vector_oid.
+(define (lookup img name)
+  (try (let ((f (ext:func img name))) (if (or (error? f) (not (procedure? f))) #f f))
+       (catch (e) #f)))
+
 (define (pg-native-load . path)
   (let ((img (ext:load (if (pair? path) (car path) (default-path)) "pg-native")))
     (if (error? img) #f
-        (let ((d (ext:func img "decode_rows")) (s (ext:func img "supported")))
-          (if (or (error? d) (error? s)) #f (cons d s))))))
+        (let ((d (lookup img "decode_rows"))
+              (s (lookup img "supported"))
+              (v (lookup img "set_vector_oid")))
+          (cond ((or (not d) (not s)) #f)
+                ((not v) (cons d s))
+                (else (list d s v)))))))

@@ -4,6 +4,7 @@
 (require "std/string" all:)
 (require "aura-pg/client" all:)
 (require "aura-pg/pool" all:)
+(require "aura-pg/decode" all:)
 
 (define (env k d) (let ((v (getenv k))) (if (and v (not (string=? v ""))) v d)))
 (define host (env "PGHOST" "127.0.0.1"))
@@ -182,6 +183,70 @@
                     (catch (e) e)))
 (check "dead pooled connection replaced" (= healed 7))
 (pg-pool-close hp)
+
+; pgvector. Official postgres images have no extension: skip unless
+; AURA_PG_VECTOR=1, which the pgvector CI job sets so a missing extension fails.
+(define (vector-tests)
+  (define required (string=? (env "AURA_PG_VECTOR" "0") "1"))
+  (define ext (try (begin (pg-query c "CREATE EXTENSION IF NOT EXISTS vector") #t) (catch (e) e)))
+  (if (string? ext)
+      (begin
+        (display "vector extension unavailable: ") (display ext) (newline)
+        (when required (check "vector extension installed" #f)))
+      (begin
+        (pg-query c "DROP TABLE IF EXISTS aura_pg_vec")
+        (pg-query c "DROP TABLE IF EXISTS aura_pg_vec_wide")
+        (pg-query c "CREATE TABLE aura_pg_vec (id int primary key, v vector(3))")
+        (pg-query c "INSERT INTO aura_pg_vec VALUES (1, '[1.5,2,3]')")
+        (define raw (car (car (pg-rows (pg-execute c "SELECT v FROM aura_pg_vec WHERE id = 1" (list))))))
+        (check "vector text before register is a string" (and (string? raw) (string-contains? raw "[")))
+        (define berr (try (pg-execute c "SELECT v FROM aura_pg_vec WHERE id = 1" (list) 'binary) (catch (e) e)))
+        (check "vector binary before register errors"
+               (and (string? berr) (string-contains? berr "binary decode unsupported")))
+        (check "usable after unregistered vector"
+               (= (car (car (pg-rows (pg-execute c "SELECT 3" (list))))) 3))
+        (define void (pg-load-vector! c))
+        (check "vector oid loaded" (and (integer? void) (> void 0)))
+        (define text-v (car (car (pg-rows (pg-execute c "SELECT v FROM aura_pg_vec WHERE id = 1" (list))))))
+        (define bin-v (car (car (pg-rows (pg-execute c "SELECT v FROM aura_pg_vec WHERE id = 1" (list) 'binary)))))
+        (unless (equal? text-v bin-v) (display "vector mismatch ") (write (list text-v bin-v)) (newline))
+        (check "vector text = binary" (equal? text-v bin-v))
+        (check "vector values" (equal? text-v #(1.5 2.0 3.0)))
+        (check "vector text param"
+               (equal? (car (car (pg-rows (pg-execute c "INSERT INTO aura_pg_vec (id, v) VALUES ($1, $2) RETURNING v"
+                                                      (list 2 #(4.0 5.0 6.0))))))
+                       #(4.0 5.0 6.0)))
+        (check "vector binary param"
+               (equal? (car (car (pg-rows (pg-execute c "INSERT INTO aura_pg_vec (id, v) VALUES ($1, $2) RETURNING v"
+                                                      (list 3 (pg-vector-binary #(7.5 8.0 9.0)))))))
+                       #(7.5 8.0 9.0)))
+        (check "vector binary param no cast"
+               (equal? (car (car (pg-rows (pg-execute c "SELECT $1" (list (pg-vector-binary #(1.5 2.0 3.0)))))))
+                       #(1.5 2.0 3.0)))
+        (check "vector binary param cached"
+               (equal? (car (car (pg-rows (pg-execute-cached c "SELECT $1::vector(3)"
+                                                            (list (pg-vector-binary #(1.5 2.0 3.0)))))))
+                       #(1.5 2.0 3.0)))
+        (check "vector null" (eq? (car (car (pg-rows (pg-execute c "SELECT NULL::vector" (list))))) 'null))
+        (define dimerr (try (pg-execute c "INSERT INTO aura_pg_vec (id, v) VALUES ($1, $2)" (list 9 #(1.0 2.0)))
+                            (catch (e) e)))
+        (check "vector dimension follows the column" (string? dimerr))
+        (check "usable after vector dimension error"
+               (= (car (car (pg-rows (pg-execute c "SELECT count(*)::int FROM aura_pg_vec" (list))))) 3))
+        (define mixed-t (car (pg-rows (pg-execute c "SELECT id, v FROM aura_pg_vec WHERE id = 2" (list)))))
+        (define mixed-b (car (pg-rows (pg-execute c "SELECT id, v FROM aura_pg_vec WHERE id = 2" (list) 'binary))))
+        (check "vector mixed row text = binary" (equal? mixed-t mixed-b))
+        (pg-query c "CREATE TABLE aura_pg_vec_wide (v vector(32))")
+        (define wide (list->vector (let loop ((i 31) (acc (list)))
+                                     (if (< i 0) acc
+                                         (loop (- i 1) (cons (exact->inexact (/ i 2)) acc))))))
+        (pg-execute c "INSERT INTO aura_pg_vec_wide VALUES ($1)" (list wide))
+        (define wide-t (car (car (pg-rows (pg-execute c "SELECT v FROM aura_pg_vec_wide" (list))))))
+        (define wide-b (car (car (pg-rows (pg-execute c "SELECT v FROM aura_pg_vec_wide" (list) 'binary)))))
+        (check "vector 32-d text = binary" (equal? wide-t wide-b))
+        (check "vector 32-d round trip" (equal? wide-t wide))
+        (pg-query c "DROP TABLE aura_pg_vec; DROP TABLE aura_pg_vec_wide"))))
+(vector-tests)
 (pg-close c)
 
 (display (if (= failures 0) "ALL PASSED" (string-append (number->string failures) " FAILED"))) (newline)

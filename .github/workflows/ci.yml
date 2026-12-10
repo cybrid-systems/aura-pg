@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["16", "17"]
+        postgres: ["16", "17", "19"]
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
@@ -68,9 +68,57 @@ jobs:
           aura --version || true
           ./run-tests.sh
 
-  postgres-tls:
-    name: postgres 17 TLS
+  postgres-19-pgvector:
+    name: postgres 19 pgvector
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:pg19
+        env:
+          POSTGRES_USER: aurapg
+          POSTGRES_PASSWORD: aurapg-ci
+          POSTGRES_DB: aurapg
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+          POSTGRES_INITDB_ARGS: --auth=scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aurapg"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: install aura (nightly)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: build native decoder (pg-native)
+        run: |
+          mkdir -p "$RUNNER_TEMP/aura/include" "$RUNNER_TEMP/aura/lib"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/include/aura_ext.h -o "$RUNNER_TEMP/aura/include/aura_ext.h"
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/lib/aura_value_abi.h -o "$RUNNER_TEMP/aura/lib/aura_value_abi.h"
+          AURA_INCLUDE="$RUNNER_TEMP/aura/include" native/build.sh
+      - name: tests
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: aurapg
+          PGPASSWORD: aurapg-ci
+          PGDATABASE: aurapg
+          AURA_PG_BENCH: "1"
+          AURA_PG_VECTOR: "1"
+        run: |
+          aura --version || true
+          ./run-tests.sh
+
+  postgres-tls:
+    name: postgres ${{ matrix.postgres }} TLS
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "19"]
     env:
       AURA_TLS_REF: fa95f0a3e9d3c3ce07618d8c7bd3efc9c0682bf6
     steps:
@@ -110,7 +158,7 @@ jobs:
             -e POSTGRES_USER=aurapg -e POSTGRES_PASSWORD=aurapg-ci -e POSTGRES_DB=aurapg \
             -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
             -e POSTGRES_INITDB_ARGS=--auth=scram-sha-256 \
-            postgres:17 \
+            postgres:${{ matrix.postgres }} \
             -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
           for i in $(seq 1 60); do
             if docker exec pg-tls pg_isready -U aurapg >/dev/null 2>&1; then
