@@ -16,12 +16,14 @@
 ;   (pg-decode-message type body)  → alist with 'type and the message fields
 ;   (pg-field msg key [default])   → field value
 ;
-; A bind parameter is a string, bytes, a number, #t/#f, or 'null; all are
-; sent in text format.
+; A bind parameter is a string, bytes, a number, #t/#f, 'null, or a vector
+; of numbers (pgvector text "[1,2,3]"). (pg-vector-binary vec) is sent in
+; pgvector's binary format; every other parameter stays text.
 
 (require "std/bytes" all:)
 (require "std/bitwise" all:)
 (require "std/string" all:)
+(require "aura-pg/decode" all:)
 
 (export pg-u8-list->bytes pg-bytes->u8-list pg-int16 pg-int32 pg-cstring
         pg-read-int16 pg-read-int32 pg-read-cstring
@@ -117,18 +119,35 @@
         ((string? v) v)
         ((bytes? v) v)
         ((number? v) (number->string v))
+        ((vector? v) (pg-vector->text v))
         (else (error "pg: unsupported parameter" v))))
 
+(define (param-payload v)
+  (if (pg-vector-binary? v) (pg-vector->binary (pg-vector-binary-vec v)) (pg-param->text v)))
+
 (define (param->u8-list v)
-  (let ((t (pg-param->text v)))
+  (let ((t (param-payload v)))
     (if (eq? t 'null)
         (pg-int32 -1)
         (let ((d (text->u8-list t))) (append (pg-int32 (length d)) d)))))
 
+(define (params-any-binary? params)
+  (let loop ((ps params))
+    (cond ((null? ps) #f)
+          ((pg-vector-binary? (car ps)) #t)
+          (else (loop (cdr ps))))))
+
+; zero format codes means "all text", which is what every non-vector bind sends
+(define (param-format-codes params)
+  (if (params-any-binary? params)
+      (append (pg-int16 (length params))
+              (apply append (map (lambda (p) (pg-int16 (if (pg-vector-binary? p) 1 0))) params)))
+      (pg-int16 0)))
+
 ; result-format: 0 text (default) or 1 binary, applied to every column
 (define (pg-bind-message portal name params . result-format)
   (pg-message #\B (append (pg-cstring portal) (pg-cstring name)
-                          (pg-int16 0)                 ; all parameters text
+                          (param-format-codes params)
                           (pg-int16 (length params))
                           (apply append (map param->u8-list params))
                           (if (and (pair? result-format) (= (car result-format) 1))

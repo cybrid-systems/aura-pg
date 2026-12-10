@@ -52,6 +52,7 @@
 
   (define text-rows (show "text   (Aura)" (best-of 3 (query 'text))))
   (define native (pg-native?))
+  (define native-decode-ms #f)
   (define binary-rows (show (if native "binary (native)" "binary (Aura)") (best-of 3 (query 'binary))))
   (display "  last ") (write (list-ref binary-rows 9999)) (newline)
 
@@ -81,6 +82,53 @@
       (display "decode (native) rows ") (display (length (vector-ref (cdr nb) 0)))
       (display " best-of-5 ms ") (display (car nb)) (newline)
       (display "  native decode equals Aura decode: ")
-      (display (equal? (vector-ref (cdr nb) 0) (cdr aura-best))) (newline)))
+      (display (equal? (vector-ref (cdr nb) 0) (cdr aura-best))) (newline)
+      ;; The acceptance target is 3 ms on a quiet machine (monotonic-ms is
+      ;; whole milliseconds). A GitHub runner measured 4 ms for the same
+      ;; binary, so CI only fails above 5 ms.
+      (display "  native decode within 3 ms: ") (display (<= (car nb) 3)) (newline)
+      (set! native-decode-ms (car nb))
+      (unless (equal? (vector-ref (cdr nb) 0) (cdr aura-best))
+        (error "pg: native decode does not match Aura decode"))))
   (unless native (display "native decoder: not installed (bench_native.aura installs it)") (newline))
+  ; pgvector, after the timed section. Skipped when the extension is absent
+  ; unless AURA_PG_VECTOR=1 (the pgvector CI job).
+  (define vector-required (string=? (let ((v (getenv "AURA_PG_VECTOR"))) (if (and v (not (string=? v ""))) v "0")) "1"))
+  (define vector-ext (try (begin (pg-query c "CREATE EXTENSION IF NOT EXISTS vector") #t) (catch (e) e)))
+  (cond ((string? vector-ext)
+         (display "vector extension unavailable: ") (display vector-ext) (newline)
+         (when vector-required (error "pg: vector extension required")))
+        (else
+         (pg-query c "DROP TABLE IF EXISTS aura_pg_vec_bench")
+         (pg-query c "CREATE TABLE aura_pg_vec_bench (v vector(8))")
+         (define sample #(1.5 2.0 -3.0 0.5 4.0 8.0 0.25 -1.0))
+         (pg-execute c "INSERT INTO aura_pg_vec_bench VALUES ($1)" (list sample))
+         (define oid (pg-load-vector! c))
+         (unless (integer? oid) (error "pg: vector oid missing"))
+         (define text-v (car (car (pg-rows (pg-execute c "SELECT v FROM aura_pg_vec_bench" (list))))))
+         (set! recorded (list))
+         (define bin-res (pg-execute c "SELECT v FROM aura_pg_vec_bench" (list) 'binary))
+         (define bin-v (car (pg-rows bin-res)))
+         (unless (equal? (list text-v) bin-v) (error "pg: vector text/binary mismatch" text-v bin-v))
+         (when native
+           (unless (pg-native-oid? oid) (error "pg: native decoder does not support vector oid" oid))
+           (define vbuf (apply bytes-append (reverse recorded)))
+           (define (find-d b off)
+             (let ((m (pg-split-message b off)))
+               (if (not m) #f
+                   (if (char=? (car m) #\D) off (find-d b (caddr m))))))
+           (define voff (find-d vbuf 0))
+           (define vfields (pg-fields bin-res))
+           (define voids (map (lambda (f) (cdr (assq 'type-oid f))) vfields))
+           (define aura-row (map (lambda (oid col) (pg-decode-binary oid col)) voids
+                                 (cdr (assq 'columns (pg-decode-message #\D (cadr (pg-split-message vbuf voff)))))))
+           (define nd (pg-native-decode vbuf voff (pg-oids->bytes voids)))
+           (when (error? nd) (error nd))
+           (unless (equal? aura-row (car (vector-ref nd 0)))
+             (error "pg: native vector decode mismatch" aura-row (car (vector-ref nd 0))))
+           (display "vector native = aura #t") (newline))
+         (pg-query c "DROP TABLE aura_pg_vec_bench")
+         (display "vector text = binary #t") (newline)))
+  (when (and native-decode-ms (> native-decode-ms 5))
+    (error "pg: native decode exceeded 5 ms"))
   (pg-close c))

@@ -10,9 +10,16 @@
 ;                                    several statements)
 ;   (pg-execute conn sql params ['binary]) → one result (Parse/Bind/Describe/
 ;                                    Execute/Sync; parameters $1, $2, ... are sent as
-;                                    text; 'binary asks for binary columns, decoded by
-;                                    pg-decode-binary, which raises on a type it does
-;                                    not know)
+;                                    text, and a vector of numbers is pgvector text
+;                                    "[1,2,3]"; (pg-vector-binary vec) sends that one
+;                                    parameter in pgvector binary and puts its type OID
+;                                    on the Parse. 'binary asks for binary columns,
+;                                    decoded by pg-decode-binary, which raises on a
+;                                    type it does not know)
+;   (pg-load-vector! conn)         → vector OID | #f. Registers pg_type 'vector'
+;                                    so later text and binary results decode to a
+;                                    vector of floats. The registry is process-wide;
+;                                    binary parameters use the most recent OID.
 ;   (pg-execute-cached conn sql params ['binary]) → like pg-execute, but the
 ;                                    Parse result is cached per connection; an
 ;                                    invalidated plan is reparsed and retried
@@ -58,7 +65,9 @@
         pg-transaction pg-listen pg-unlisten pg-notify
         pg-wait-notification pg-take-notifications
         pg-parameter pg-backend-pid pg-status pg-last-error pg-close pg-closed?
-        pg-quote-ident pg-error-message)
+        pg-quote-ident pg-error-message pg-load-vector!
+        pg-vector-binary pg-set-vector-oid! pg-vector-oid
+        pg-vector->text pg-vector->binary)
 
 (define default-timeout-ms 30000)
 
@@ -372,14 +381,34 @@
 (define (binary-opt? opts)
   (and (pair? opts) (eq? (car opts) 'binary)))
 
+; Parse OIDs for one extended query. A pg-vector-binary parameter contributes
+; its OID (explicit, or the most recently registered vector OID); every other
+; parameter stays 0 so the server infers it. No binary vector → empty OID
+; list, the same Parse as before.
+(define (parse-oids params)
+  (let loop ((ps params) (acc (list)) (explicit #f))
+    (if (null? ps)
+        (if explicit (reverse acc) (list))
+        (if (pg-vector-binary? (car ps))
+            (let ((oid (or (pg-vector-binary-oid (car ps)) (pg-vector-oid))))
+              (unless oid
+                (error "pg: vector oid is not registered; call pg-set-vector-oid! or pg-load-vector!"))
+              (loop (cdr ps) (cons oid acc) #t))
+            (loop (cdr ps) (cons 0 acc) explicit)))))
+
 (define (pg-execute conn sql params . opts)
-  (conn 'send (bytes-append (pg-parse-message "" sql (list))
+  (conn 'send (bytes-append (pg-parse-message "" sql (parse-oids params))
                             (pg-bind-message "" "" params (if (binary-opt? opts) 1 0))
                             (pg-describe-message 'portal "")
                             (pg-execute-message "" 0)
                             (pg-sync-message)))
   (let ((results (collect conn)))
     (if (null? results) (make-result (list) (list) "") (car results))))
+
+(define (pg-load-vector! conn)
+  (let* ((rs (pg-query conn "SELECT oid::int4 FROM pg_type WHERE typname = 'vector'"))
+         (rows (if (pair? rs) (pg-rows (car rs)) (list))))
+    (if (null? rows) #f (pg-set-vector-oid! (car (car rows))))))
 
 ; ── health check and prepared statements (aura-pg#11) ───────────────
 

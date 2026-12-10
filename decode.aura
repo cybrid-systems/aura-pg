@@ -12,10 +12,19 @@
 ;   bool, int2/int4/int8/oid, float4/float8, text/varchar/name/bpchar/json,
 ;   jsonb, bytea, date ("YYYY-MM-DD"), timestamp ("YYYY-MM-DD HH:MM:SS[.ffffff]",
 ;   same as the text output), timestamptz (UTC, "...+00"), uuid, and
-;   one-dimensional int4[]/int8[]/float4[]/float8[] (pgvector: cast the
-;   column to float4[]). Any other type raises
-;   "pg: binary decode unsupported for type oid N" instead of dropping it.
+;   one-dimensional int4[]/int8[]/float4[]/float8[], and pgvector's vector
+;   once its OID is registered (pg-set-vector-oid! / pg-load-vector!).
+;   Any other type raises "pg: binary decode unsupported for type oid N"
+;   instead of dropping it.
 ;   (pg-binary-oid? oid) → #t when pg-decode-binary handles oid.
+;
+;   pgvector `vector` has no fixed OID. Text is "[1,2,3]" (NaN / Infinity /
+;   -Infinity); binary is int16 dim, int16 unused (0), then dim big-endian
+;   float32s, dimensions 1..16000. A vector of numbers passed as a query
+;   parameter is that text form. (pg-vector-binary vec [oid]) marks one
+;   parameter to be sent in the binary form; the OID defaults to the most
+;   recently registered one. Unregistered OIDs stay on the old path: text
+;   comes back as a string, binary raises.
 ;
 ;   (pg-install-native! nat) installs the optional native decoder: nat is
 ;   what pg-native's (pg-native-load [path]) returns, a pair
@@ -33,7 +42,10 @@
 (require "std/bitwise" all:)
 
 (export pg-decode-text pg-decode-row pg-oid pg-decode-binary pg-binary-oid?
-        pg-install-native! pg-native? pg-native-decode pg-native-oid? pg-oids->bytes)
+        pg-install-native! pg-native? pg-native-decode pg-native-oid? pg-oids->bytes
+        pg-set-vector-oid! pg-vector-oid pg-vector-oid?
+        pg-vector->text pg-text->vector pg-vector->binary pg-binary->vector
+        pg-vector-binary pg-vector-binary? pg-vector-binary-oid pg-vector-binary-vec)
 
 (define pg-oid
   (list (cons 'bool 16) (cons 'bytea 17) (cons 'int8 20) (cons 'int2 21)
@@ -48,10 +60,86 @@
     (if n n (error "pg: bad numeric text" s))))
 
 (define (float-text s)
-  (cond ((string=? s "NaN") (/ 0.0 0.0))
-        ((string=? s "Infinity") (/ 1.0 0.0))
-        ((string=? s "-Infinity") (/ -1.0 0.0))
+  (cond ((or (string=? s "NaN") (string=? s "nan")) (/ 0.0 0.0))
+        ((or (string=? s "Infinity") (string=? s "inf")) (/ 1.0 0.0))
+        ((or (string=? s "-Infinity") (string=? s "-inf")) (/ -1.0 0.0))
         (else (exact->inexact (number-or-error s)))))
+
+; ── pgvector `vector` (OID is assigned per database) ────────────────
+
+(define vector-max-dim 16000)
+(define vector-oids (list))
+
+(define (pg-vector-oid? oid) (if (memv oid vector-oids) #t #f))
+; most recently registered, the default for binary parameters
+(define (pg-vector-oid) (if (null? vector-oids) #f (car vector-oids)))
+
+(define (check-vector-dim n)
+  (cond ((< n 1) (error "pg: vector must have at least 1 dimension"))
+        ((> n vector-max-dim) (error "pg: vector dimension exceeds 16000"))))
+
+(define (vector-elem-text x)
+  (unless (number? x) (error "pg: vector element must be a number" x))
+  (cond ((not (= x x)) "NaN")
+        ((= x (/ 1.0 0.0)) "Infinity")
+        ((= x (/ -1.0 0.0)) "-Infinity")
+        (else (number->string (exact->inexact x)))))
+
+(define (vector-elem-strings vec n)
+  (let loop ((i 0) (acc (list)))
+    (if (= i n)
+        (reverse acc)
+        (loop (+ i 1) (cons (vector-elem-text (vector-ref vec i)) acc)))))
+
+(define (pg-vector->text vec)
+  (let ((n (vector-length vec)))
+    (check-vector-dim n)
+    (string-append "[" (string-join (vector-elem-strings vec n) ",") "]")))
+
+(define (empty-piece? parts)
+  (let loop ((ps parts))
+    (cond ((null? ps) #f)
+          ((string=? (car ps) "") #t)
+          (else (loop (cdr ps))))))
+
+(define (pg-text->vector raw)
+  (let ((s (if (bytes? raw) (bytes->string raw) raw)))
+    (let ((n (string-length s)))
+      (if (or (< n 2) (not (char=? (string-ref s 0) #\[)) (not (char=? (string-ref s (- n 1)) #\])))
+          (error "pg: bad vector text" s)
+          (let ((inner (string-trim (substring s 1 (- n 1)))))
+            (if (string=? inner "")
+                (error "pg: vector must have at least 1 dimension")
+                (let ((parts (map string-trim (string-split inner ","))))
+                  (when (empty-piece? parts) (error "pg: bad vector text" s))
+                  (check-vector-dim (length parts))
+                  (list->vector (map float-text parts)))))))))
+
+(define (pg-vector->binary vec)
+  (let ((n (vector-length vec)))
+    (check-vector-dim n)
+    (let ((b (make-bytes (+ 4 (* n 4)) 0)))
+      (bytes-set! b 0 n 'u16be)
+      (bytes-set! b 2 0 'u16be)
+      (let loop ((i 0))
+        (if (= i n)
+            b
+            (let ((x (vector-ref vec i)))
+              (unless (number? x) (error "pg: vector element must be a number" x))
+              (bytes-set! b (+ 4 (* i 4)) (exact->inexact x) 'f32be)
+              (loop (+ i 1))))))))
+
+; ('pg-vector-binary . (oid-or-#f . vector)) — wire sends this one parameter
+; in binary format. oid #f means "the most recently registered vector oid".
+(define (pg-vector-binary vec . oid)
+  (unless (vector? vec) (error "pg: vector-binary expects a vector" vec))
+  (cons 'pg-vector-binary (cons (if (pair? oid) (car oid) #f) vec)))
+
+(define (pg-vector-binary? v)
+  (and (pair? v) (eq? (car v) 'pg-vector-binary) (pair? (cdr v)) (vector? (cddr v))))
+
+(define (pg-vector-binary-oid v) (cadr v))
+(define (pg-vector-binary-vec v) (cddr v))
 
 ; "{1,2.5,NULL}" → #(1 2.5 null); one-dimensional arrays only
 (define (decode-array s element)
@@ -80,6 +168,7 @@
               ((= oid 17) (decode-bytea s))
               ((or (= oid 1021) (= oid 1022)) (decode-array s float-text))
               ((or (= oid 1007) (= oid 1016)) (decode-array s number-or-error))
+              ((pg-vector-oid? oid) (pg-text->vector s))
               (else s)))))
 
 (define (pg-decode-row fields columns)
@@ -186,7 +275,19 @@
                          (loop (+ k 1) (+ off 4 len) (cons (element b (+ off 4)) acc)))))))))))
 
 (define binary-oids (list 16 17 19 20 21 23 25 26 114 700 701 1007 1016 1021 1022 1042 1043 1082 1114 1184 2950 3802))
-(define (pg-binary-oid? oid) (if (memv oid binary-oids) #t #f))
+(define (pg-binary-oid? oid) (if (or (memv oid binary-oids) (pg-vector-oid? oid)) #t #f))
+
+(define (pg-binary->vector b)
+  (let ((n (bytes-length b)))
+    (when (< n 4) (error "pg: bad binary vector"))
+    (let ((dim (u16 b 0)) (unused (u16 b 2)))
+      (when (or (not (= unused 0)) (< dim 1) (> dim vector-max-dim)
+                (not (= n (+ 4 (* dim 4)))))
+        (error "pg: bad binary vector"))
+      (let loop ((i 0) (acc (list)))
+        (if (= i dim)
+            (list->vector (reverse acc))
+            (loop (+ i 1) (cons (f32 b (+ 4 (* i 4))) acc)))))))
 
 (define (pg-decode-binary oid raw)
   (if (eq? raw 'null)
@@ -209,6 +310,7 @@
               ((= oid 1016) (decode-binary-array b s64))
               ((= oid 1021) (decode-binary-array b f32))
               ((= oid 1022) (decode-binary-array b f64))
+              ((pg-vector-oid? oid) (pg-binary->vector b))
               (else (error (string-append "pg: binary decode unsupported for type oid "
                                           (number->string oid))))))))
 
@@ -216,11 +318,44 @@
 
 (define native-decode #f)
 (define native-supported #f)
+(define native-set-vector-oid #f)
 
+(define (tell-native-vector-oid! oid)
+  (when native-set-vector-oid
+    (let ((r (native-set-vector-oid oid)))
+      (when (error? r) (error (if (string? r) r "pg: set_vector_oid failed"))))))
+
+; Move oid to the front (binary parameters use the most recent one) and
+; teach the native decoder, which keeps its own copy of the set.
+(define (pg-set-vector-oid! oid)
+  (unless (and (exact? oid) (integer? oid) (> oid 0))
+    (error "pg: vector oid must be a positive integer" oid))
+  (let loop ((os vector-oids) (acc (list)))
+    (cond ((null? os) (set! vector-oids (cons oid (reverse acc))))
+          ((= (car os) oid) (loop (cdr os) acc))
+          (else (loop (cdr os) (cons (car os) acc)))))
+  (tell-native-vector-oid! oid)
+  oid)
+
+(define (push-vector-oids-to-native!)
+  (let loop ((os (reverse vector-oids)))
+    (unless (null? os)
+      (tell-native-vector-oid! (car os))
+      (loop (cdr os)))))
+
+; nat is (decode_rows . supported), or a list
+; (decode_rows supported [set_vector_oid]) from a newer pg-native.
 (define (pg-install-native! nat)
-  (when (and (pair? nat) (procedure? (car nat)) (procedure? (cdr nat)))
-    (set! native-supported (cdr nat))
-    (set! native-decode (car nat)))
+  (cond ((and (list? nat) (>= (length nat) 2) (procedure? (car nat)) (procedure? (cadr nat)))
+         (set! native-decode (car nat))
+         (set! native-supported (cadr nat))
+         (set! native-set-vector-oid
+               (if (and (>= (length nat) 3) (procedure? (list-ref nat 2))) (list-ref nat 2) #f))
+         (push-vector-oids-to-native!))
+        ((and (pair? nat) (procedure? (car nat)) (procedure? (cdr nat)))
+         (set! native-decode (car nat))
+         (set! native-supported (cdr nat))
+         (set! native-set-vector-oid #f)))
   (if native-decode #t #f))
 
 (define (pg-native?) (if native-decode #t #f))
