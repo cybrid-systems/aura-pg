@@ -10,7 +10,7 @@ PostgreSQL 19 与 pgvector（aura-pg#21、#22）：
 - `postgres 19 pgvector` job 使用已发布的 `pgvector/pgvector:pg19`（不用自建镜像）。`AURA_PG_VECTOR=1` 时 `CREATE EXTENSION vector` 失败会让测试失败；官方 postgres 镜像没有扩展时跳过。
 - pgvector `vector` 的文本格式 `[1,2,3]` 与二进制格式（int16 维度、int16 0、大端 float32）都能作为参数写入、也能从结果读回成 float vector。OID 不固定，`(pg-load-vector! conn)` / `(pg-set-vector-oid! oid)` 登记后文本和二进制解码才认这个类型；未登记时文本仍是字符串，二进制报 `pg: binary decode unsupported for type oid N`。
 - 数值 vector 参数默认走文本。`(pg-vector-binary vec)` 只把该参数改成二进制，并在 Parse 里带上 OID。维度以列定义为准。
-- 原生解码把 `vector` 放进和 `float4[]` 相同的 FLOATS arena，由 `make_rows_typed` 一次造出，不逐元素 `make_float`。10k×8 基准的热路径不登记 vector OID，best-of-5 仍 ≤ 3 ms。
+- 原生解码把 `vector` 放进和 `float4[]` 相同的 FLOATS arena，由 `make_rows_typed` 一次造出，不逐元素 `make_float`。10k×8 基准的热路径不登记 vector OID。本机 best-of-5 仍是 3 ms；`monotonic-ms` 只有整毫秒，GitHub runner 上同一二进制曾量到 4 ms，所以 CI 只在超过 5 ms 时失败。
 
 TLS 与连接池加固（aura-pg#11、#12）：
 
