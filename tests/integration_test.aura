@@ -205,6 +205,9 @@
                (and (string? berr) (string-contains? berr "binary decode unsupported")))
         (check "usable after unregistered vector"
                (= (car (car (pg-rows (pg-execute c "SELECT 3" (list))))) 3))
+        (check "plain vector param before register is text"
+               (equal? (car (car (pg-rows (pg-execute c "SELECT $1::text" (list #(1.0 2.0))))))
+                       "[1.0,2.0]"))
         (define void (pg-load-vector! c))
         (check "vector oid loaded" (and (integer? void) (> void 0)))
         (define text-v (car (car (pg-rows (pg-execute c "SELECT v FROM aura_pg_vec WHERE id = 1" (list))))))
@@ -212,10 +215,13 @@
         (unless (equal? text-v bin-v) (display "vector mismatch ") (write (list text-v bin-v)) (newline))
         (check "vector text = binary" (equal? text-v bin-v))
         (check "vector values" (equal? text-v #(1.5 2.0 3.0)))
-        (check "vector text param"
+        (check "vector auto-binary param"
                (equal? (car (car (pg-rows (pg-execute c "INSERT INTO aura_pg_vec (id, v) VALUES ($1, $2) RETURNING v"
                                                       (list 2 #(4.0 5.0 6.0))))))
                        #(4.0 5.0 6.0)))
+        (check "vector auto-binary no cast"
+               (equal? (car (car (pg-rows (pg-execute c "SELECT $1" (list #(1.5 2.0 3.0))))))
+                       #(1.5 2.0 3.0)))
         (check "vector binary param"
                (equal? (car (car (pg-rows (pg-execute c "INSERT INTO aura_pg_vec (id, v) VALUES ($1, $2) RETURNING v"
                                                       (list 3 (pg-vector-binary #(7.5 8.0 9.0)))))))
@@ -226,6 +232,10 @@
         (check "vector binary param cached"
                (equal? (car (car (pg-rows (pg-execute-cached c "SELECT $1::vector(3)"
                                                             (list (pg-vector-binary #(1.5 2.0 3.0)))))))
+                       #(1.5 2.0 3.0)))
+        (check "vector auto-binary cached"
+               (equal? (car (car (pg-rows (pg-execute-cached c "SELECT $1::vector(3)"
+                                                            (list #(1.5 2.0 3.0))))))
                        #(1.5 2.0 3.0)))
         (check "vector null" (eq? (car (car (pg-rows (pg-execute c "SELECT NULL::vector" (list))))) 'null))
         (define dimerr (try (pg-execute c "INSERT INTO aura_pg_vec (id, v) VALUES ($1, $2)" (list 9 #(1.0 2.0)))

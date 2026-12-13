@@ -9,7 +9,7 @@ PostgreSQL 19 与 pgvector（aura-pg#21、#22）：
 - CI 矩阵增加官方 `postgres:19` 服务容器；TLS job 同时覆盖 17 和 19。协议、SCRAM-SHA-256、COPY、迁移、路由、队列、池和二进制解码在 PostgreSQL 19.0 上无需协议层改动即可通过。
 - `postgres 19 pgvector` job 使用已发布的 `pgvector/pgvector:pg19`（不用自建镜像）。`AURA_PG_VECTOR=1` 时 `CREATE EXTENSION vector` 失败会让测试失败；官方 postgres 镜像没有扩展时跳过。
 - pgvector `vector` 的文本格式 `[1,2,3]` 与二进制格式（int16 维度、int16 0、大端 float32）都能作为参数写入、也能从结果读回成 float vector。OID 不固定，`(pg-load-vector! conn)` / `(pg-set-vector-oid! oid)` 登记后文本和二进制解码才认这个类型；未登记时文本仍是字符串，二进制报 `pg: binary decode unsupported for type oid N`。
-- 数值 vector 参数默认走文本。`(pg-vector-binary vec)` 只把该参数改成二进制，并在 Parse 里带上 OID。维度以列定义为准。
+- 登记 vector OID 后，数值 vector 参数默认走二进制，Parse 自动带上 OID；未登记时仍走文本。`(pg-vector-binary vec [oid])` 可显式强制二进制/指定 OID。`pg-prepare` 可选传入 params，让预编译语句在首次 Parse 时带 vector OID。维度以列定义为准。
 - 原生解码把 `vector` 放进和 `float4[]` 相同的 FLOATS arena，由 `make_rows_typed` 一次造出，不逐元素 `make_float`。10k×8 基准的热路径不登记 vector OID。本机 best-of-5 仍是 3 ms；`monotonic-ms` 只有整毫秒，GitHub runner 上同一二进制曾量到 4 ms，所以 CI 只在超过 5 ms 时失败。
 
 TLS 与连接池加固（aura-pg#11、#12）：

@@ -17,8 +17,9 @@
 ;   (pg-field msg key [default])   → field value
 ;
 ; A bind parameter is a string, bytes, a number, #t/#f, 'null, or a vector
-; of numbers (pgvector text "[1,2,3]"). (pg-vector-binary vec) is sent in
-; pgvector's binary format; every other parameter stays text.
+; of numbers. A vector is sent as pgvector binary when a vector OID is
+; registered, else as text "[1,2,3]"; (pg-vector-binary vec [oid]) forces
+; binary. Every other parameter stays text.
 
 (require "std/bytes" all:)
 (require "std/bitwise" all:)
@@ -123,7 +124,9 @@
         (else (error "pg: unsupported parameter" v))))
 
 (define (param-payload v)
-  (if (pg-vector-binary? v) (pg-vector->binary (pg-vector-binary-vec v)) (pg-param->text v)))
+  (cond ((pg-vector-binary? v) (pg-vector->binary (pg-vector-binary-vec v)))
+        ((and (vector? v) (pg-vector-oid)) (pg-vector->binary v))
+        (else (pg-param->text v))))
 
 (define (param->u8-list v)
   (let ((t (param-payload v)))
@@ -134,14 +137,14 @@
 (define (params-any-binary? params)
   (let loop ((ps params))
     (cond ((null? ps) #f)
-          ((pg-vector-binary? (car ps)) #t)
+          ((pg-vector-param-binary? (car ps)) #t)
           (else (loop (cdr ps))))))
 
 ; zero format codes means "all text", which is what every non-vector bind sends
 (define (param-format-codes params)
   (if (params-any-binary? params)
       (append (pg-int16 (length params))
-              (apply append (map (lambda (p) (pg-int16 (if (pg-vector-binary? p) 1 0))) params)))
+              (apply append (map (lambda (p) (pg-int16 (if (pg-vector-param-binary? p) 1 0))) params)))
       (pg-int16 0)))
 
 ; result-format: 0 text (default) or 1 binary, applied to every column

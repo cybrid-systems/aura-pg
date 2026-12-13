@@ -138,7 +138,7 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
 ;; => ((#(1.0 2.0 3.0)))
 ```
 
-数值 vector 作为参数时走文本格式 `[1.0,2.0,3.0]`。`(pg-vector-binary vec)` 只把这一个参数改成 pgvector 二进制（int16 维度、int16 0、随后维度个大端 float32），并在 Parse 里带上类型 OID。维度跟列定义走：`vector(3)` 对不上由服务端报错，连接仍可用，不用把列 cast 成 `float4[]`。
+登记 OID 后，数值 vector 参数默认走 pgvector 二进制（int16 维度、int16 0、随后维度个大端 float32），Parse 自动带上类型 OID；未登记 OID 时仍走文本 `[1.0,2.0,3.0]`。`(pg-vector-binary vec [oid])` 可强制二进制并指定 OID。维度跟列定义走：`vector(3)` 对不上由服务端报错，连接仍可用，不用把列 cast 成 `float4[]`。
 
 还没登记 OID 时，文本结果保持字符串，二进制结果报 `pg: binary decode unsupported for type oid N`，不丢字段。
 

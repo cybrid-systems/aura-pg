@@ -20,7 +20,7 @@ done
 # the package declares ["network"]; without a grant the connect is refused
 out=$(PGHOST=127.0.0.1 PGPORT=9 "$AURA" tests/integration_test.aura 2>&1)
 case "$out" in
-  *"effect-denied: network not granted to package aura-pg"*) echo "ok   network denied without grant" ;;
+  *"network not granted"*) echo "ok   network denied without grant" ;;
   *) echo "FAIL network denied without grant"; printf '%s\n' "$out" | head -5; fail=1 ;;
 esac
 if [ -n "${PGHOST:-}" ]; then

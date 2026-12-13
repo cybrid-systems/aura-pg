@@ -21,9 +21,9 @@
 ;   pgvector `vector` has no fixed OID. Text is "[1,2,3]" (NaN / Infinity /
 ;   -Infinity); binary is int16 dim, int16 unused (0), then dim big-endian
 ;   float32s, dimensions 1..16000. A vector of numbers passed as a query
-;   parameter is that text form. (pg-vector-binary vec [oid]) marks one
-;   parameter to be sent in the binary form; the OID defaults to the most
-;   recently registered one. Unregistered OIDs stay on the old path: text
+;   parameter uses the binary form when a vector OID is registered (the
+;   default), otherwise text. (pg-vector-binary vec [oid]) forces binary
+;   with an explicit OID. Unregistered OIDs stay on the old path: text
 ;   comes back as a string, binary raises.
 ;
 ;   (pg-install-native! nat) installs the optional native decoder: nat is
@@ -45,7 +45,8 @@
         pg-install-native! pg-native? pg-native-decode pg-native-oid? pg-oids->bytes
         pg-set-vector-oid! pg-vector-oid pg-vector-oid?
         pg-vector->text pg-text->vector pg-vector->binary pg-binary->vector
-        pg-vector-binary pg-vector-binary? pg-vector-binary-oid pg-vector-binary-vec)
+        pg-vector-binary pg-vector-binary? pg-vector-binary-oid pg-vector-binary-vec
+        pg-vector-param-binary?)
 
 (define pg-oid
   (list (cons 'bool 16) (cons 'bytea 17) (cons 'int8 20) (cons 'int2 21)
@@ -140,6 +141,12 @@
 
 (define (pg-vector-binary-oid v) (cadr v))
 (define (pg-vector-binary-vec v) (cddr v))
+
+; A plain vector becomes a binary parameter once a vector OID is registered;
+; before registration it stays text so old callers keep working.
+(define (pg-vector-param-binary? v)
+  (or (pg-vector-binary? v)
+      (and (vector? v) (pg-vector-oid) #t)))
 
 ; "{1,2.5,NULL}" → #(1 2.5 null); one-dimensional arrays only
 (define (decode-array s element)
