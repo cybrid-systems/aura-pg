@@ -12,6 +12,15 @@ PostgreSQL 19 与 pgvector（aura-pg#21、#22）：
 - 登记 vector OID 后，数值 vector 参数默认走二进制，Parse 自动带上 OID；未登记时仍走文本。`(pg-vector-binary vec [oid])` 可显式强制二进制/指定 OID。`pg-prepare` 可选传入 params，让预编译语句在首次 Parse 时带 vector OID。维度以列定义为准。
 - 原生解码把 `vector` 放进和 `float4[]` 相同的 FLOATS arena，由 `make_rows_typed` 一次造出，不逐元素 `make_float`。10k×8 基准的热路径不登记 vector OID。本机 best-of-5 仍是 3 ms；`monotonic-ms` 只有整毫秒，GitHub runner 上同一二进制曾量到 4 ms，所以 CI 只在超过 5 ms 时失败。
 
+wire 编码与连接池往返（aura-pg#25、#26）：
+
+- 前端消息改为单 bytes 缓冲写入：`pg-message` 接受 bytes（仍兼容 u8 list），`pg-parse-message`/`pg-bind-message`/`pg-describe-message`/`pg-execute-message`/`pg-query-message`/startup/SASL/COPY 不再经过 `bytes->list` + list append + `pg-u8-list->bytes`；`pg-bind-message` 直接把 portal/名字/格式码/参数/结果格式写进一帧，pgvector 二进制参数直接写入帧。
+- `pg-vector->binary` 按 8 维展开直接写 `f32be` 到目标 bytes，不再逐元素 `exact->inexact`，非数值元素保持原错误；`pg-read-int16`/`pg-read-int32` 改用 `bytes-ref` 大端原语。
+- 连接池 `health-check` 默认改为 `'lazy`：热复用不发 `pg-ping`（只做 0ms 本地 socket 探测，已到达的字节保留在连接缓冲），空闲达到 `health-check-ms` 才 ping；显式 `(health-check . #t)` 保持每次复用前 ping，`(health-check . #f)` 关闭检查。复用连接在任何服务端回复前断开时，`pg-with-connection` 丢弃并换新连接重试一次。
+- 新增 `pg-pool-metrics`（原子累计 `roundtrips`/`pings`/`reuses`/`opens`/`probes`）与 `pg-stats`；`pg-transaction-context` / `pg-transaction-setup` 把 `BEGIN` 与 `SET LOCAL`/app 租户配置合并成一条简单查询（一个 roundtrip，保持提交/回滚与 RLS 语义）；`pg-query-one` 是简单查询单结果快速路径；`pg-execute-cached` 首次调用把 Parse+Bind+Describe+Execute+Sync 一次写出（1 RTT）。
+- 测试：wire 覆盖空参数、NULL、多参数、二进制结果、pgvector、非法元素；client 覆盖简单查询计数、SQL 字面量转义、合并事务往返/回滚、懒健康检查热复用零 ping、health-check-ms 超时 ping；集成覆盖 RLS 租户隔离（superuser 下用非 superuser 角色）、死连接恢复、health-check-ms 过期重连。
+- 微基准（本机同时有 aura 构建任务，wall-clock 有波动）：`pg-parse-message` 240B 0.61→0.03 ms/call（目标 <0.05）；`pg-bind-message` 512d 5.85→0.8–0.9 ms/call，`pg-vector->binary` 512d 1.82→0.7–0.8 ms/call（目标 0.2 未达，安静单核微基准约 0.35ms，残余在 Aura 解释器逐元素 `bytes-set!`）；`pg-execute $1::int8` 0.80→0.61–0.74 ms/call（本地 RTT 下限 `pg-ping` ~0.17ms）；13k 次微基准进程 user CPU 19.8s→3.8s。连接池固定往返中去掉热复用 ping、BEGIN+set_config 2→1、`pg-execute-cached` 首调用 2→1。
+
 TLS 与连接池加固（aura-pg#11、#12）：
 
 - 可选 `aura-pg/tls`：`pg-connect-tls` 发 SSLRequest 后经 aura-tls（OpenSSL 3）握手，启动与 SCRAM 全在 TLS 上；默认校验证书链与主机名，服务端 `N` 默认报错，`verify . #f` / `allow-plaintext` 可显式放宽。明文 `pg-connect` 默认路径不变。

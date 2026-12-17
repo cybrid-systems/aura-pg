@@ -8,6 +8,8 @@
 ;   (pg-connect-transport transport user database password)     → conn
 ;   (pg-query conn sql)            → list of results (simple query; may hold
 ;                                    several statements)
+;   (pg-query-one conn sql)        → first result of a simple query (fast
+;                                    path for a single parameterless SQL)
 ;   (pg-execute conn sql params ['binary]) → one result (Parse/Bind/Describe/
 ;                                    Execute/Sync; parameters $1, $2, ... are sent as
 ;                                    text, and a vector of numbers is pgvector text
@@ -33,6 +35,14 @@
 ;   (pg-rows result) (pg-columns result) (pg-tag result) (pg-row-alists result)
 ;   (pg-transaction conn thunk)    → BEGIN; thunk; COMMIT (ROLLBACK and re-raise
 ;                                    on error)
+;   (pg-transaction-setup conn setup-sql thunk) → BEGIN + setup-sql in one
+;                                    round trip, thunk, COMMIT (ROLLBACK on error)
+;   (pg-transaction-context conn tenant admin thunk) → like
+;                                    pg-transaction-setup with SET LOCAL
+;                                    app.tenant_id/app.admin
+;   (pg-quote-literal s)           → SQL string literal for s
+;   (pg-stats conn)                → ((roundtrips . n) (pings . n)
+;                                    (ready . n) (errors . n))
 ;   (pg-listen conn channel) (pg-unlisten conn channel) (pg-notify conn channel payload)
 ;   (pg-wait-notification conn timeout-ms) → notification alist | #f
 ;   (pg-take-notifications conn)   → queued notifications, oldest first
@@ -57,7 +67,7 @@
 (require "aura-pg/decode" all:)
 
 (export pg-connect pg-connect-transport pg-tcp-transport pg-negotiate-tls
-        pg-query pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
+        pg-query pg-query-one pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
         pg-ping pg-prepare pg-deallocate pg-deallocate-all
         pg-execute-prepared pg-execute-cached
         pg-copy-in pg-copy-in-start pg-copy-send pg-copy-end pg-copy-fail
@@ -67,7 +77,8 @@
         pg-parameter pg-backend-pid pg-status pg-last-error pg-close pg-closed?
         pg-quote-ident pg-error-message pg-load-vector!
         pg-vector-binary pg-set-vector-oid! pg-vector-oid
-        pg-vector->text pg-vector->binary)
+        pg-vector->text pg-vector->binary
+        pg-quote-literal pg-transaction-setup pg-transaction-context pg-stats)
 
 (define default-timeout-ms 30000)
 
@@ -131,7 +142,12 @@
         (last-error #f)
         (stmt-cache (list))     ; sql text → named statement (aura-pg#11)
         (stmt-n 0)
-        (closed #f))
+        (closed #f)
+        (roundtrips 0)          ; client/server exchanges (aura-pg#26)
+        (pings 0)
+        (ready-count 0)
+        (errors 0)
+        (lease-ready 0))        ; ReadyForQuery replies in this lease (#26)
     (define (fill! ms)
       (let ((chunk (recv ms)))
         (cond ((bytes? chunk)
@@ -162,12 +178,22 @@
                        (if stop-on-notify
                            msg
                            (begin (set! notes (cons msg notes)) (next ms stop-on-notify))))
-                      ((eq? type 'ready) (set! status (pg-field msg 'status)) msg)
+                      ((eq? type 'ready)
+                       (set! ready-count (+ ready-count 1))
+                       (set! lease-ready (+ lease-ready 1))
+                       (set! status (pg-field msg 'status))
+                       msg)
                       ((eq? type 'backend-key) (set! pid (pg-field msg 'pid)) msg)
                       (else msg)))))))
     (lambda (op . args)
       (cond ((eq? op 'send)
-             (if closed (error "pg: connection is closed") (send (car args))))
+             (if closed
+                 (error "pg: connection is closed")
+                 (try (begin (send (car args)) #t)
+                      (catch (e)
+                        (let ((err (keep-error e)))
+                          (set! closed #t)
+                          (raise err))))))
             ((eq? op 'next) (next (if (pair? args) (car args) #f)
                                   (and (pair? args) (pair? (cdr args)) (cadr args))))
             ((eq? op 'param)
@@ -218,7 +244,34 @@
             ((eq? op 'new-stmt-name)
              (set! stmt-n (+ stmt-n 1))
              (string-append "aura_pg_stmt_" (number->string stmt-n)))
-            ((eq? op 'set-error) (set! last-error (car args)))
+            ((eq? op 'roundtrip) (set! roundtrips (+ roundtrips 1)) #t)
+            ((eq? op 'ping)
+             (set! pings (+ pings 1))
+             (set! roundtrips (+ roundtrips 1))
+             #t)
+            ; #26: non-blocking local socket check; no query is sent. Any
+            ; bytes already waiting are kept in the connection buffer for
+            ; the next real read (e.g. an asynchronous NOTIFY).
+            ((eq? op 'probe)
+             (if closed
+                 'closed
+                 (let ((r (try (recv 0) (catch (e) 'closed))))
+                   (cond ((and (bytes? r) (> (bytes-length r) 0))
+                          (set! buf (bytes-append (bytes-slice buf off (bytes-length buf)) r))
+                          (set! off 0)
+                          'alive)
+                         ((eq? r 'timeout) 'alive)
+                         (else (set! closed #t) 'closed)))))
+            ((eq? op 'lease-ready) lease-ready)
+            ((eq? op 'mark-idle) (set! lease-ready 0) #t)
+            ((eq? op 'stats)
+             (list (cons 'roundtrips roundtrips)
+                   (cons 'pings pings)
+                   (cons 'ready ready-count)
+                   (cons 'errors errors)))
+            ((eq? op 'set-error)
+             (when (car args) (set! errors (+ errors 1)))
+             (set! last-error (car args)))
             ((eq? op 'last-error) last-error)
             ((eq? op 'closed?) closed)
             ((eq? op 'close)
@@ -341,6 +394,7 @@
 
 ; Collect results until ReadyForQuery. rows are gathered newest first.
 (define (collect conn)
+  (conn 'roundtrip)
   (let loop ((fields (list)) (rows (list)) (results (list)) (err #f))
     (let* ((m (conn 'next)) (t (mtype m)))
       (cond
@@ -377,6 +431,11 @@
 (define (pg-query conn sql)
   (conn 'send (pg-query-message sql))
   (collect conn))
+
+; Single-result simple query fast path (#26): no Parse/Bind/Describe/Execute.
+(define (pg-query-one conn sql)
+  (let ((rs (pg-query conn sql)))
+    (if (null? rs) (make-result (list) (list) "") (car rs))))
 
 (define (binary-opt? opts)
   (and (pair? opts) (eq? (car opts) 'binary)))
@@ -417,6 +476,7 @@
 ; Empty simple query: one round trip, no rows. On an optional timeout
 ; the connection is closed (the reply may be half-read) and this raises.
 (define (pg-ping conn . opts)
+  (conn 'ping)
   (conn 'send (pg-query-message ""))
   (let ((deadline (if (pair? opts) (car opts) #f)))
     (let loop ()
@@ -464,25 +524,43 @@
            (or (string=? code "0A000") (string=? code "26000"))))))
 
 ; Execute sql through a named statement, parsing it only the first time.
+; On a cache miss Parse+Bind+Describe+Execute+Sync go out in one write (and
+; one round trip, #25/#26); cache hits send only Bind/Describe/Execute/Sync.
 ; On an invalidated plan, deallocate it and retry once with a fresh Parse.
 (define (pg-execute-cached conn sql params . opts)
-  (let loop ((retried #f))
-    (let ((name (or (conn 'cache-get sql)
-                    (let ((n (conn 'new-stmt-name)))
-                      (pg-prepare conn n sql params)
-                      (conn 'cache-put sql n)
-                      n))))
-      (conn 'set-error #f)
-      (let ((failed #f) (value #f))
-        (set! value (try (pg-execute-prepared conn name params
-                                              (if (binary-opt? opts) 'binary 'text))
-                         (catch (e) (set! failed (keep-error e)) #f)))
-        (cond ((not failed) value)
-              ((and (not retried) (prepared-retryable? conn))
-               (conn 'cache-remove sql)
-               (try (pg-deallocate conn name) (catch (e) #f))
-               (loop #t))
-              (else (raise failed)))))))
+  (let ((bin? (binary-opt? opts)))
+    (let loop ((retried #f))
+      (let* ((hit (conn 'cache-get sql))
+             (fresh? (not hit))
+             (name (or hit (conn 'new-stmt-name))))
+        (conn 'set-error #f)
+        (let ((failed #f) (value #f))
+          (set! value
+                (try
+                 (begin
+                   (conn 'send
+                         (if fresh?
+                             (bytes-append
+                              (pg-parse-message name sql (parse-oids params))
+                              (pg-bind-message "" name params (if bin? 1 0))
+                              (pg-describe-message 'portal "")
+                              (pg-execute-message "" 0)
+                              (pg-sync-message))
+                             (bytes-append
+                              (pg-bind-message "" name params (if bin? 1 0))
+                              (pg-describe-message 'portal "")
+                              (pg-execute-message "" 0)
+                              (pg-sync-message))))
+                   (when fresh? (conn 'cache-put sql name))
+                   (let ((results (collect conn)))
+                     (if (null? results) (make-result (list) (list) "") (car results))))
+                 (catch (e) (set! failed (keep-error e)) #f)))
+          (cond ((not failed) value)
+                ((and (not retried) (prepared-retryable? conn))
+                 (conn 'cache-remove sql)
+                 (try (pg-deallocate conn name) (catch (e) #f))
+                 (loop #t))
+                (else (raise failed))))))))
 
 ; ── COPY (aura-pg#13) ───────────────────────────────────────────────
 
@@ -490,6 +568,7 @@
 
 ; read to ReadyForQuery after CopyDone/CopyFail; returns the tag or raises
 (define (copy-finish conn)
+  (conn 'roundtrip)
   (let loop ((tag #f) (err #f))
     (let* ((m (conn 'next)) (t (mtype m)))
       (cond ((eq? t 'command-complete) (loop (pg-field m 'tag) err))
@@ -509,6 +588,7 @@
                       (copy-finish conn)))))
 
 (define (pg-copy-in-start conn sql)
+  (conn 'roundtrip)
   (conn 'send (pg-query-message sql))
   (let loop ((err #f))
     (let* ((m (conn 'next)) (t (mtype m)))
@@ -532,6 +612,7 @@
     (pg-copy-end sender)))
 
 (define (pg-copy-out conn sql)
+  (conn 'roundtrip)
   (conn 'send (pg-query-message sql))
   (let loop ((seen #f) (chunks (list)) (err #f))
     (let* ((m (conn 'next)) (t (mtype m)))
@@ -549,6 +630,7 @@
 
 ; stream each CopyData chunk to proc; returns the CommandComplete tag
 (define (pg-copy-out-stream conn sql proc)
+  (conn 'roundtrip)
   (conn 'send (pg-query-message sql))
   (let loop ((seen #f) (tag #f) (err #f) (failed #f))
     (let* ((m (conn 'next)) (t (mtype m)))
@@ -582,6 +664,65 @@
      (let ((err (keep-error e)))
        (unless (conn 'closed?) (pg-query conn "ROLLBACK"))
        (raise err)))))
+
+; #26: BEGIN and transaction-local setup (SET LOCAL / set_config) in one
+; simple-query exchange. setup-sql is a SQL fragment, e.g.
+; "SET LOCAL app.tenant_id = 't1'" or a SELECT set_config(...) list.
+; Rollback/commit semantics match pg-transaction.
+(define (pg-transaction-setup conn setup-sql thunk)
+  (let ((script (if (and (string? setup-sql) (> (string-length setup-sql) 0))
+                    (string-append "BEGIN; " setup-sql)
+                    "BEGIN")))
+    (try
+     (begin
+       (pg-query conn script)
+       (try
+        (let ((v (thunk)))
+          (pg-query conn "COMMIT")
+          v)
+        (catch (e)
+          (let ((err (keep-error e)))
+            (unless (conn 'closed?) (pg-query conn "ROLLBACK"))
+            (raise err)))))
+     (catch (e)
+       (let ((err (keep-error e)))
+         (unless (conn 'closed?)
+           (let ((st (pg-status conn)))
+             (when (or (string=? st "T") (string=? st "E"))
+               (try (pg-query conn "ROLLBACK") (catch (x) #f)))))
+         (raise err))))))
+
+; Quote a value as a PostgreSQL string literal (single quotes doubled).
+(define (pg-quote-literal s)
+  (let* ((str (cond ((string? s) s)
+                    ((bytes? s) (bytes->string s))
+                    ((number? s) (number->string s))
+                    (else (error "pg: cannot quote SQL literal" s))))
+         (n (string-length str)))
+    (let loop ((i 0))
+      (when (< i n)
+        (when (= (char->integer (string-ref str i)) 0)
+          (error "pg: NUL byte not allowed in SQL literal"))
+        (loop (+ i 1))))
+    (string-append "'" (string-replace str "'" "''") "'")))
+
+; #26: BEGIN + SET LOCAL app.tenant_id/app.admin in one round trip.
+; admin may be #t/#f or a string value ("1"/"0"). Both settings are local
+; to the transaction (set_config(..., true)), so RLS isolation is unchanged.
+(define (pg-transaction-context conn tenant admin thunk)
+  (let* ((tenant-s (if (string? tenant) tenant (string-append tenant "")))
+         (admin-s (cond ((eq? admin #t) "1")
+                        ((eq? admin #f) "0")
+                        ((string? admin) admin)
+                        (else (string-append admin ""))))
+         (setup (string-append
+                 "SELECT set_config('app.tenant_id', " (pg-quote-literal tenant-s)
+                 ", true), set_config('app.admin', " (pg-quote-literal admin-s) ", true)")))
+    (pg-transaction-setup conn setup thunk)))
+
+; #26: exposed connection counters (roundtrips/pings/ready/errors).
+(define (pg-stats conn)
+  (conn 'stats))
 
 ; ── LISTEN / NOTIFY ─────────────────────────────────────────────────
 

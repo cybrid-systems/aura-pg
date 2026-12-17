@@ -116,19 +116,47 @@
                   (check-vector-dim (length parts))
                   (list->vector (map float-text parts)))))))))
 
+; #25: write the whole pgvector payload into one bytes buffer. Unrolling
+; by 8 cuts the interpreter loop overhead; bytes-set! checks/floats the
+; element itself (integers and floats both go through the same cast to
+; f32 as exact->inexact did). If an element is not a number, the fallback
+; reports the same "pg: vector element must be a number" error as before.
+(define (fill-f32be! b vec n)
+  (let loop ((i 0) (base 4))
+    (if (<= (+ i 8) n)
+        (begin
+          (bytes-set! b base (vector-ref vec i) 'f32be)
+          (bytes-set! b (+ base 4) (vector-ref vec (+ i 1)) 'f32be)
+          (bytes-set! b (+ base 8) (vector-ref vec (+ i 2)) 'f32be)
+          (bytes-set! b (+ base 12) (vector-ref vec (+ i 3)) 'f32be)
+          (bytes-set! b (+ base 16) (vector-ref vec (+ i 4)) 'f32be)
+          (bytes-set! b (+ base 20) (vector-ref vec (+ i 5)) 'f32be)
+          (bytes-set! b (+ base 24) (vector-ref vec (+ i 6)) 'f32be)
+          (bytes-set! b (+ base 28) (vector-ref vec (+ i 7)) 'f32be)
+          (loop (+ i 8) (+ base 32)))
+        (let tail ((j i) (off base))
+          (if (= j n)
+              b
+              (begin
+                (bytes-set! b off (vector-ref vec j) 'f32be)
+                (tail (+ j 1) (+ off 4))))))))
+
 (define (pg-vector->binary vec)
   (let ((n (vector-length vec)))
     (check-vector-dim n)
     (let ((b (make-bytes (+ 4 (* n 4)) 0)))
       (bytes-set! b 0 n 'u16be)
       (bytes-set! b 2 0 'u16be)
-      (let loop ((i 0))
-        (if (= i n)
+      (let ((r (try (begin (fill-f32be! b vec n) 'ok) (catch (e) e))))
+        (if (eq? r 'ok)
             b
-            (let ((x (vector-ref vec i)))
-              (unless (number? x) (error "pg: vector element must be a number" x))
-              (bytes-set! b (+ 4 (* i 4)) (exact->inexact x) 'f32be)
-              (loop (+ i 1))))))))
+            (let loop ((i 0))
+              (if (= i n)
+                  (raise r)
+                  (let ((x (vector-ref vec i)))
+                    (if (number? x)
+                        (loop (+ i 1))
+                        (error "pg: vector element must be a number" x))))))))))
 
 ; ('pg-vector-binary . (oid-or-#f . vector)) — wire sends this one parameter
 ; in binary format. oid #f means "the most recently registered vector oid".

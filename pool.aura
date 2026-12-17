@@ -1,4 +1,4 @@
-; aura-pg/pool — fixed-size connection pool (#5705, aura-pg#11)
+; aura-pg/pool — fixed-size connection pool (#5705, aura-pg#11, #26)
 ;
 ;   (pg-pool-open size connect [wait-ms | opts]) → pool
 ;        connect: thunk returning a connection
@@ -9,9 +9,13 @@
 ;                                  (default #f: never)
 ;          (max-lifetime-ms . n)   close a connection this old
 ;                                  (default #f: never)
-;          (health-check . bool)   ping a reused connection before lending
-;                                  (default #t)
-;          (health-check-ms . n)   ping timeout (default 5000)
+;          (health-check . mode)   #f: never check; #t: ping before every
+;                                  reuse (old behaviour, tests/fault recovery);
+;                                  default 'lazy: hot reuse sends no query,
+;                                  only a zero-RTT local socket probe, and
+;                                  pings once idle reaches health-check-ms
+;          (health-check-ms . n)   lazy idle threshold and ping timeout
+;                                  (default 5000)
 ;   (pg-with-connection pool proc)     proc receives a connection; it goes
 ;                                      back to the pool afterwards
 ;   (pg-pool-acquire pool) → lease     (pg-lease-conn lease) → connection
@@ -19,6 +23,8 @@
 ;   (pg-pool-maintain pool) → n         close idle/expired or already-dead
 ;                                      free connections now
 ;   (pg-pool-stats pool)  → ((size . n) (open . n))
+;   (pg-pool-metrics pool) → ((roundtrips . n) (pings . n) (reuses . n)
+;                             (opens . n) (probes . n))
 ;   (pg-pool-close pool)
 ;
 ; Fiber bodies can run at the same time on different threads, so the pool
@@ -35,6 +41,14 @@
 ; an expired idle connection is also swept by pg-pool-maintain (there is
 ; no background fiber). A connection object itself is not for concurrent
 ; use: one fiber at a time, which is what a lease gives.
+;
+; #26: the default health check is lazy. A hot reused connection sends no
+; query (no pg-ping round trip); the pool checks the socket locally (0 ms
+; recv probe, which also preserves any queued NOTIFY bytes) and only pings
+; when the connection has been idle for health-check-ms. If a reused
+; connection turns out to be closed before any server response, the first
+; business call retries once on a fresh connection so a dead idle
+; connection is not exposed to the caller.
 
 (require "aura-pg/client" all:)
 
@@ -43,7 +57,8 @@
 (define (keep-error e) (if (string? e) (string-append e "") e))
 
 (export pg-pool-open pg-pool-acquire pg-pool-release pg-with-connection
-        pg-lease-conn pg-pool-stats pg-pool-close pg-pool-maintain)
+        pg-lease-conn pg-pool-stats pg-pool-close pg-pool-maintain
+        pg-pool-metrics)
 
 (define (make-cell) (let ((v #f)) (lambda args (if (null? args) v (set! v (car args))))))
 
@@ -55,12 +70,28 @@
 (define (slot-cell pool slot) (vector-ref (pool-ref pool 'cells) slot))
 (define (slot-born pool slot) (vector-ref (pool-ref pool 'borns) slot))
 (define (slot-idle pool slot) (vector-ref (pool-ref pool 'idles) slot))
+(define (slot-reused pool slot) (vector-ref (pool-ref pool 'reuseds) slot))
+(define (slot-base pool slot) (vector-ref (pool-ref pool 'stats-base) slot))
 
 ; opts is either a bare wait-ms integer or one alist of (key . value).
 (define (pool-opt opts key default)
   (if (or (null? opts) (integer? (car opts)))
       default
       (let ((hit (assoc key (car opts)))) (if hit (cdr hit) default))))
+
+(define (make-metrics)
+  (list (cons 'roundtrips (atomic:counter 0))
+        (cons 'pings (atomic:counter 0))
+        (cons 'reuses (atomic:counter 0))
+        (cons 'opens (atomic:counter 0))
+        (cons 'probes (atomic:counter 0))))
+
+(define (metric-cell pool key)
+  (let ((hit (assq key (pool-ref pool 'metrics)))) (if hit (cdr hit) #f)))
+
+(define (metric-add! pool key n)
+  (when (> n 0)
+    (let ((c (metric-cell pool key))) (when c (atomic:add! c n)))))
 
 (define (pg-pool-open size connect . opts)
   (if (or (not (integer? size)) (< size 1))
@@ -69,18 +100,22 @@
                           (car opts) (pool-opt opts 'wait-ms 30000)))
              (idle-ms (pool-opt opts 'idle-ms #f))
              (max-life (pool-opt opts 'max-lifetime-ms #f))
-             (health (pool-opt opts 'health-check #t))
+             (health (pool-opt opts 'health-check 'lazy))
              (health-ms (pool-opt opts 'health-check-ms 5000))
              (free (channel:create size))
              (cells (make-cells size))
              (borns (make-cells size))
-             (idles (make-cells size)))
+             (idles (make-cells size))
+             (reuseds (make-cells size))
+             (stats-base (make-cells size)))
         (let loop ((i 0)) (when (< i size) (channel:send free i) (loop (+ i 1))))
         (list (cons 'free free) (cons 'cells cells) (cons 'size size) (cons 'closed (make-cell))
               (cons 'connect connect) (cons 'wait-ms wait-ms)
               (cons 'idle-ms idle-ms) (cons 'max-lifetime-ms max-life)
               (cons 'health-check health) (cons 'health-ms health-ms)
-              (cons 'borns borns) (cons 'idles idles)))))
+              (cons 'borns borns) (cons 'idles idles)
+              (cons 'reuseds reuseds) (cons 'stats-base stats-base)
+              (cons 'metrics (make-metrics))))))
 
 (define (take-slot pool)
   (let ((free (pool-ref pool 'free)) (limit (pool-ref pool 'wait-ms)))
@@ -105,24 +140,64 @@
     (or (and idle-ms idle (>= (- now idle) idle-ms))
         (and max-life born (>= (- now born) max-life)))))
 
+(define (stat-value st key)
+  (let ((hit (and st (assq key st)))) (if hit (cdr hit) 0)))
+
+; Move the connection's counter deltas into the pool's atomic counters.
+; Called by the fiber holding the slot, so the per-slot base is not shared.
+(define (flush-stats! pool slot c)
+  (when c
+    (let* ((base-cell (slot-base pool slot))
+           (base (base-cell))
+           (cur (try (c 'stats) (catch (e) base))))
+      (metric-add! pool 'roundtrips (- (stat-value cur 'roundtrips)
+                                       (stat-value base 'roundtrips)))
+      (metric-add! pool 'pings (- (stat-value cur 'pings)
+                                  (stat-value base 'pings)))
+      (base-cell cur))))
+
+(define (ping-ok? pool c)
+  (try (begin (pg-ping c (pool-ref pool 'health-ms)) #t)
+       (catch (e) #f)))
+
+; Non-blocking local socket probe: no query, no round trip.
+(define (probe-ok? pool c)
+  (metric-add! pool 'probes 1)
+  (eq? (try (c 'probe) (catch (e) 'closed)) 'alive))
+
 ; the slot was taken off the free channel; on failure put it back
 (define (open-slot! pool slot cell)
   (let* ((failed #f)
          (fresh (try ((pool-ref pool 'connect)) (catch (e) (set! failed (keep-error e)) #f))))
     (if failed
         (begin (cell #f)
+               ((slot-base pool slot) #f)
+               ((slot-reused pool slot) #f)
                (channel:send (pool-ref pool 'free) slot)
                (raise failed))
         (begin (cell fresh)
                ((slot-born pool slot) (monotonic-ms))
                ((slot-idle pool slot) #f)
+               ((slot-reused pool slot) #f)
+               ((slot-base pool slot) (try (fresh 'stats) (catch (e) #f)))
+               (metric-add! pool 'opens 1)
                (cons slot fresh)))))
 
 (define (drop-slot! pool slot cell)
   (let ((c (cell)))
-    (when c (try (pg-close c) (catch (e) #f)))
+    (when c
+      (flush-stats! pool slot c)
+      (try (pg-close c) (catch (e) #f)))
     (cell #f)
-    ((slot-idle pool slot) #f)))
+    ((slot-idle pool slot) #f)
+    ((slot-base pool slot) #f)
+    ((slot-reused pool slot) #f)))
+
+(define (reuse-lease! pool slot c)
+  ((slot-idle pool slot) #f)
+  ((slot-reused pool slot) #t)
+  (metric-add! pool 'reuses 1)
+  (cons slot c))
 
 (define (pg-pool-acquire pool)
   (when (closed? pool) (error "pg: pool is closed"))
@@ -132,20 +207,35 @@
            (error "pg: pool is closed"))
           (else
            (let ((c (cell)))
-             (cond ((or (not (usable? c)) (slot-expired? pool slot))
-                    (drop-slot! pool slot cell)
-                    (open-slot! pool slot cell))
-                   ((and (pool-ref pool 'health-check) ((slot-idle pool slot)))
-                    ; a reused connection may have died while idle
-                    (let ((alive? (try (begin (pg-ping c (pool-ref pool 'health-ms)) #t)
-                                       (catch (e) #f))))
-                      (if alive?
-                          (begin ((slot-idle pool slot) #f) (cons slot c))
-                          (begin (drop-slot! pool slot cell)
-                                 (open-slot! pool slot cell)))))
-                   (else
-                    ((slot-idle pool slot) #f)
-                    (cons slot c))))))))
+             (cond
+              ((or (not (usable? c)) (slot-expired? pool slot))
+               (drop-slot! pool slot cell)
+               (open-slot! pool slot cell))
+              (else
+               (let ((mode (pool-ref pool 'health-check))
+                     (health-ms (pool-ref pool 'health-ms))
+                     (idle ((slot-idle pool slot))))
+                 (cond
+                  ((eq? mode #f)
+                   (reuse-lease! pool slot c))
+                  ((eq? mode #t)
+                   ; explicit eager check: ping before every reuse
+                   (if (ping-ok? pool c)
+                       (reuse-lease! pool slot c)
+                       (begin (drop-slot! pool slot cell)
+                              (open-slot! pool slot cell))))
+                  (else
+                   ; default lazy: ping only when idle >= health-check-ms;
+                   ; hot reuse gets a local zero-RTT probe for EOF/close
+                   (if (and idle (>= (- (monotonic-ms) idle) health-ms))
+                       (if (ping-ok? pool c)
+                           (reuse-lease! pool slot c)
+                           (begin (drop-slot! pool slot cell)
+                                  (open-slot! pool slot cell)))
+                       (if (probe-ok? pool c)
+                           (reuse-lease! pool slot c)
+                           (begin (drop-slot! pool slot cell)
+                                  (open-slot! pool slot cell))))))))))))))
 
 (define (pg-lease-conn lease) (cdr lease))
 
@@ -153,14 +243,35 @@
   (let* ((slot (car lease)) (c (cdr lease)) (cell (slot-cell pool slot)))
     (cond ((or (closed? pool) (not (usable? c)))
            (drop-slot! pool slot cell))
-          (else ((slot-idle pool slot) (monotonic-ms))))
+          (else
+           (flush-stats! pool slot c)
+           (try (c 'mark-idle) (catch (e) #f))
+           ((slot-idle pool slot) (monotonic-ms))))
     (channel:send (pool-ref pool 'free) slot)))
 
+; Run proc on a pooled connection. A reused connection that is already
+; closed before any server reply is dropped and the proc is retried once
+; on a fresh connection (#26); errors after a server reply are not retried.
 (define (pg-with-connection pool proc)
-  (let ((lease (pg-pool-acquire pool)))
-    (try
-     (let ((v (proc (cdr lease)))) (pg-pool-release pool lease) v)
-     (catch (e) (let ((err (keep-error e))) (pg-pool-release pool lease) (raise err))))))
+  (let loop ((attempt 0))
+    (let* ((lease (pg-pool-acquire pool))
+           (slot (car lease))
+           (c (cdr lease))
+           (reused ((slot-reused pool slot)))
+           (failed #f)
+           (value #f))
+      (set! value (try (proc c) (catch (e) (set! failed (keep-error e)) #f)))
+      (cond
+       ((not failed)
+        (pg-pool-release pool lease)
+        value)
+       ((and (= attempt 0) reused (pg-closed? c)
+             (= (try (c 'lease-ready) (catch (e) 1)) 0))
+        (pg-pool-release pool lease)
+        (loop 1))
+       (else
+        (pg-pool-release pool lease)
+        (raise failed))))))
 
 ; Close dead, idle or expired free connections now. Returns how many closed.
 (define (pg-pool-maintain pool)
@@ -188,6 +299,13 @@
                         (if (= i (vector-length cells)) n
                             (loop (+ i 1) (let ((c ((vector-ref cells i))))
                                             (if (and c (not (pg-closed? c))) (+ n 1) n)))))))))
+
+(define (pg-pool-metrics pool)
+  (list (cons 'roundtrips (atomic:counter-value (metric-cell pool 'roundtrips)))
+        (cons 'pings (atomic:counter-value (metric-cell pool 'pings)))
+        (cons 'reuses (atomic:counter-value (metric-cell pool 'reuses)))
+        (cons 'opens (atomic:counter-value (metric-cell pool 'opens)))
+        (cons 'probes (atomic:counter-value (metric-cell pool 'probes)))))
 
 ; closes the idle connections now; leased ones close when they come back
 (define (pg-pool-close pool)

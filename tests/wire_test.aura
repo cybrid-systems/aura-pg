@@ -64,3 +64,16 @@
 (display (bytes->list (pg-bind-message "" "" (list 7 (pg-vector-binary #(1.5 2.5)))))) (newline)
 (pg-set-vector-oid! 4242)
 (display (bytes->list (pg-bind-message "" "" (list #(1.0 2.0))))) (newline)
+
+; #25: byte-exact wire v3 regression cases (empty params, NULL, multi-param,
+; binary result format, vector payload, invalid vector element)
+(display (bytes->list (pg-bind-message "" "" (list)))) (newline)
+(display (bytes->list (pg-bind-message "p" "s" (list 'null "" "hé" 42 -7 #t #f (string->bytes "ab")) 1))) (newline)
+(display (bytes->list (pg-parse-message "stmt" "SELECT $1, $2" (list 23 0 4242)))) (newline)
+(display (bytes->list (pg-describe-message 'statement "stmt"))) (newline)
+(display (bytes->list (pg-execute-message "p" 10))) (newline)
+(display (bytes->list (pg-close-message 'statement "stmt"))) (newline)
+(display (bytes->list (pg-startup-message (list (cons "user" "u") (cons "database" "d") (cons "client_encoding" "UTF8"))))) (newline)
+(display (bytes->list (pg-vector->binary #(1.5 -2.5 0.0)))) (newline)
+(display (bytes=? (pg-message #\Q (pg-cstring "x")) (pg-message #\Q (make-bytes (list 120 0))))) (newline)
+(display (try (pg-vector->binary #(1.5 "x")) (catch (e) e))) (newline)

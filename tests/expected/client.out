@@ -22,9 +22,10 @@ three
 #f
 pg: server closed the connection
 (((1)) ((2)))
-(startup 80 66 66)
+(startup 80 66)
+((roundtrips . 2) (pings . 0) (ready . 3) (errors . 0))
 ((7))
-(startup 80 66 81 80 66)
+(startup 80 81 80)
 #t
 pg: ping timed out
 (2 #f)
@@ -43,3 +44,21 @@ pg: pool exhausted
 4242
 ((size . 2) (open . 2))
 pg: pool is closed
+((7))
+((roundtrips . 1) (pings . 0) (ready . 2) (errors . 0))
+("'a''b'" "''" "'12'")
+"pg: NUL byte not allowed in SQL literal"
+42
+("BEGIN; SELECT set_config('app.tenant_id', 't''1', true), set_config('app.admin', '1', true)" "COMMIT")
+((roundtrips . 2) (pings . 0) (ready . 3) (errors . 0))
+"boom"
+("BEGIN; SELECT set_config('app.tenant_id', 'x', true), set_config('app.admin', '0', true)" "ROLLBACK")
+((1))
+((2))
+(startup 81 81)
+("SELECT 1" "SELECT 1")
+((roundtrips . 2) (pings . 0) (reuses . 1) (opens . 1) (probes . 1))
+((2))
+(startup 81 81 81)
+("SELECT 1" "" "SELECT 2")
+((roundtrips . 3) (pings . 1) (reuses . 1) (opens . 1) (probes . 0))

@@ -184,6 +184,77 @@
 (check "dead pooled connection replaced" (= healed 7))
 (pg-pool-close hp)
 
+;; #26: transaction context merges BEGIN + SET LOCAL into one roundtrip;
+;; RLS isolation and rollback semantics are preserved. Superusers bypass
+;; RLS even with FORCE, so under a superuser the rows are read through a
+;; non-superuser role via SET LOCAL ROLE in the merged setup query.
+(define ctx-c (connect))
+(define ctx-super
+  (let ((r (pg-query-one ctx-c "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")))
+    (and (pair? (pg-rows r)) (eq? (car (car (pg-rows r))) #t))))
+(pg-query ctx-c "DROP TABLE IF EXISTS aura_pg_ctx_t")
+(when ctx-super
+  (pg-query ctx-c "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aura_pg_rls_ctx26') THEN CREATE ROLE aura_pg_rls_ctx26 NOLOGIN; END IF; END $$"))
+(pg-query ctx-c "CREATE TABLE aura_pg_ctx_t (tenant_id text, v int)")
+(pg-query ctx-c "ALTER TABLE aura_pg_ctx_t ENABLE ROW LEVEL SECURITY")
+(pg-query ctx-c "ALTER TABLE aura_pg_ctx_t FORCE ROW LEVEL SECURITY")
+(pg-query ctx-c "CREATE POLICY tenant_only ON aura_pg_ctx_t USING (tenant_id = current_setting('app.tenant_id', true)) WITH CHECK (tenant_id = current_setting('app.tenant_id', true))")
+(when ctx-super
+  (pg-query ctx-c "GRANT SELECT, INSERT ON aura_pg_ctx_t TO aura_pg_rls_ctx26"))
+(define (ctx-run tenant admin thunk)
+  (if ctx-super
+      (pg-transaction-setup ctx-c
+        (string-append "SET LOCAL ROLE aura_pg_rls_ctx26; SELECT set_config('app.tenant_id', "
+                       (pg-quote-literal tenant) ", true), set_config('app.admin', "
+                       (pg-quote-literal (if admin "1" "0")) ", true)")
+        thunk)
+      (pg-transaction-context ctx-c tenant admin thunk)))
+(ctx-run "A" #f (lambda () (pg-query-one ctx-c "INSERT INTO aura_pg_ctx_t VALUES ('A', 1)")))
+(ctx-run "B" #f (lambda () (pg-query-one ctx-c "INSERT INTO aura_pg_ctx_t VALUES ('B', 2)")))
+(define ctx-a (ctx-run "A" #f (lambda () (pg-rows (pg-query-one ctx-c "SELECT tenant_id, v FROM aura_pg_ctx_t ORDER BY v")))))
+(define ctx-b (ctx-run "B" #f (lambda () (pg-rows (pg-query-one ctx-c "SELECT tenant_id, v FROM aura_pg_ctx_t ORDER BY v")))))
+(check "transaction context RLS tenant A" (equal? ctx-a (list (list "A" 1))))
+(check "transaction context RLS tenant B" (equal? ctx-b (list (list "B" 2))))
+(check "context local after commit"
+       (string=? (car (car (pg-rows (pg-query-one ctx-c "SELECT current_setting('app.tenant_id', true)")))) ""))
+(define ctx-st0 (cdr (assq 'roundtrips (pg-stats ctx-c))))
+(pg-transaction-context ctx-c "C" #t (lambda () (pg-query-one ctx-c "SELECT 1")))
+(define ctx-st1 (cdr (assq 'roundtrips (pg-stats ctx-c))))
+(check "context begin+setup merged (3 roundtrips)" (= (- ctx-st1 ctx-st0) 3))
+(define ctx-err (try (pg-transaction-context ctx-c "C" #f (lambda () (error "ctx abort"))) (catch (e) e)))
+(check "context rollback re-raises" (string=? ctx-err "ctx abort"))
+(check "status idle after context rollback" (string=? (pg-status ctx-c) "I"))
+(pg-query ctx-c "DROP TABLE aura_pg_ctx_t")
+(when ctx-super (pg-query ctx-c "DROP ROLE aura_pg_rls_ctx26"))
+(pg-close ctx-c)
+
+;; #26: lazy pool health check: hot reuse sends no pg-ping; an idle
+;; connection past health-check-ms is pinged and a dead one replaced.
+(define lp (pg-pool-open 1 connect '((health-check-ms . 20))))
+(pg-with-connection lp (lambda (cn) (pg-query-one cn "SELECT 1")))
+(define lm0 (pg-pool-metrics lp))
+(define lp-pid (let ((pid #f))
+                 (pg-with-connection lp
+                   (lambda (cn) (set! pid (pg-backend-pid cn)) (pg-query-one cn "SELECT 2")))
+                 pid))
+(define lm1 (pg-pool-metrics lp))
+(check "hot reuse no ping" (= (cdr (assq 'pings lm1)) (cdr (assq 'pings lm0))))
+(check "hot reuse probe counted"
+       (= (cdr (assq 'probes lm1)) (+ 1 (cdr (assq 'probes lm0)))))
+(check "hot reuse counted" (= (cdr (assq 'reuses lm1)) (+ 1 (cdr (assq 'reuses lm0)))))
+(check "hot reuse roundtrips counted"
+       (> (cdr (assq 'roundtrips lm1)) (cdr (assq 'roundtrips lm0))))
+(pg-execute c "SELECT pg_terminate_backend($1)" (list lp-pid))
+(fiber:sleep 40)
+(define lp-healed (try (pg-with-connection lp
+                                           (lambda (cn) (car (car (pg-rows (pg-query-one cn "SELECT 9"))))))
+                       (catch (e) e)))
+(check "dead idle connection recovered after health-check-ms" (= lp-healed 9))
+(define lm2 (pg-pool-metrics lp))
+(check "expired idle ping counted" (= (cdr (assq 'pings lm2)) (+ 1 (cdr (assq 'pings lm1)))))
+(check "dead idle connection reopened" (= (cdr (assq 'opens lm2)) (+ 1 (cdr (assq 'opens lm1)))))
+(pg-pool-close lp)
+
 ; pgvector. Official postgres images have no extension: skip unless
 ; AURA_PG_VECTOR=1, which the pgvector CI job sets so a missing extension fails.
 (define (vector-tests)

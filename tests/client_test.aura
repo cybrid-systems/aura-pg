@@ -125,10 +125,11 @@
 (display (try (pg-query (pg-connect-transport (scripted (list handshake)) "u" "d" "p") "SELECT 1")
               (catch (e) e))) (newline)
 
-; 11. prepared statement cache: Parse once, Bind/Execute per call
+; 11. prepared statement cache: first call pipelines Parse+Bind+Describe+
+; Execute+Sync (one write/RTT), later calls reuse the named statement
 (define t11 (scripted (list handshake
-                             (bytes-append (msg #\1 (list)) (ready #\I))
-                             (bytes-append (msg #\2 (list)) (rowdesc (list (cons "n" 23)))
+                             (bytes-append (msg #\1 (list)) (msg #\2 (list))
+                                           (rowdesc (list (cons "n" 23)))
                                            (datarow (list "1")) (complete "SELECT 1") (ready #\I))
                              (bytes-append (msg #\2 (list)) (rowdesc (list (cons "n" 23)))
                                            (datarow (list "2")) (complete "SELECT 1") (ready #\I)))))
@@ -136,14 +137,15 @@
 (display (list (pg-rows (pg-execute-cached c11 "SELECT $1::int AS n" (list 1)))
                (pg-rows (pg-execute-cached c11 "SELECT $1::int AS n" (list 2))))) (newline)
 (display (sent-types t11)) (newline)
+(display (pg-stats c11)) (newline)
 
 ; 12. an invalidated cached plan is deallocated and parsed once more
 (define t12 (scripted (list handshake
-                             (bytes-append (msg #\1 (list)) (ready #\I))
-                             (bytes-append (errmsg "0A000" "cached plan must not change result type") (ready #\I))
+                             (bytes-append (msg #\1 (list))
+                                           (errmsg "0A000" "cached plan must not change result type") (ready #\I))
                              (bytes-append (complete "DEALLOCATE") (ready #\I))
-                             (bytes-append (msg #\1 (list)) (ready #\I))
-                             (bytes-append (msg #\2 (list)) (rowdesc (list (cons "n" 23)))
+                             (bytes-append (msg #\1 (list)) (msg #\2 (list))
+                                           (rowdesc (list (cons "n" 23)))
                                            (datarow (list "7")) (complete "SELECT 1") (ready #\I)))))
 (define c12 (pg-connect-transport t12 "u" "d" "p"))
 (display (pg-rows (pg-execute-cached c12 "SELECT * FROM t" (list)))) (newline)
@@ -212,3 +214,82 @@
 (display (pg-pool-stats pool)) (newline)
 (pg-pool-close pool)
 (display (try (pg-pool-acquire pool) (catch (e) e))) (newline)
+
+; 16. pg-query-one simple fast path and connection counters
+(define t16 (scripted (list handshake
+                             (bytes-append (rowdesc (list (cons "n" 23)))
+                                           (datarow (list "7")) (complete "SELECT 1") (ready #\I)))))
+(define c16 (pg-connect-transport t16 "u" "d" "p"))
+(write (pg-rows (pg-query-one c16 "SELECT 7"))) (newline)
+(write (pg-stats c16)) (newline)
+
+; 17. pg-quote-literal escapes quotes and rejects NUL
+(write (list (pg-quote-literal "a'b") (pg-quote-literal "") (pg-quote-literal 12))) (newline)
+(write (try (pg-quote-literal (list->string (list #\a (integer->char 0)))) (catch (e) e))) (newline)
+
+(define (sent-queries t)
+  (map (lambda (b) (bytes->string (bytes-slice b 5 (- (bytes-length b) 1))))
+       (cdr ((cdr (assq 'sent t))))))
+
+; 18. transaction context merges BEGIN + set_config into one simple query;
+; the context is local to the transaction and COMMIT is the second exchange.
+(define t18 (scripted (list handshake
+                             (bytes-append (complete "BEGIN") (complete "SELECT 1") (ready #\T))
+                             (bytes-append (complete "COMMIT") (ready #\I)))))
+(define c18 (pg-connect-transport t18 "u" "d" "p"))
+(write (pg-transaction-context c18 "t'1" #t (lambda () 42))) (newline)
+(write (sent-queries t18)) (newline)
+(write (pg-stats c18)) (newline)
+
+; 19. transaction context rolls back on a thunk error
+(define t19 (scripted (list handshake
+                             (bytes-append (complete "BEGIN") (complete "SELECT 1") (ready #\T))
+                             (bytes-append (complete "ROLLBACK") (ready #\I)))))
+(define c19 (pg-connect-transport t19 "u" "d" "p"))
+(write (try (pg-transaction-context c19 "x" #f (lambda () (error "boom"))) (catch (e) e))) (newline)
+(write (sent-queries t19)) (newline)
+
+; 20. pool lazy health check: hot reuse sends no ping (only a local probe)
+(define (scripted-idle chunks)
+  (let ((sent (list)) (left chunks))
+    (list (cons 'send (lambda (b) (set! sent (cons b sent))))
+          (cons 'recv (lambda (ms)
+                        (if (and ms (= ms 0))
+                            'timeout
+                            (if (null? left)
+                                (if ms 'timeout #f)
+                                (let ((c (car left))) (set! left (cdr left)) c)))))
+          (cons 'close (lambda () #t))
+          (cons 'sent (lambda () (reverse sent))))))
+(define t20 (scripted-idle (list handshake
+                                 (bytes-append (rowdesc (list (cons "n" 23)))
+                                               (datarow (list "1")) (complete "SELECT 1") (ready #\I))
+                                 (bytes-append (rowdesc (list (cons "n" 23)))
+                                               (datarow (list "2")) (complete "SELECT 2") (ready #\I)))))
+(define c20 (pg-connect-transport t20 "u" "d" "p"))
+(define p20 (pg-pool-open 1 (lambda () c20)))
+(write (pg-rows (pg-with-connection p20 (lambda (c) (pg-query-one c "SELECT 1"))))) (newline)
+(write (pg-rows (pg-with-connection p20 (lambda (c) (pg-query-one c "SELECT 1"))))) (newline)
+(write (sent-types t20)) (newline)
+(write (sent-queries t20)) (newline)
+(write (pg-pool-metrics p20)) (newline)
+(pg-pool-close p20)
+
+; 21. lazy pool pings only after health-check-ms idle
+(define t21 (scripted-idle (list handshake
+                                 (bytes-append (rowdesc (list (cons "n" 23)))
+                                               (datarow (list "1")) (complete "SELECT 1") (ready #\I))
+                                 (bytes-append (msg #\I (list)) (ready #\I))
+                                 (bytes-append (rowdesc (list (cons "n" 23)))
+                                               (datarow (list "2")) (complete "SELECT 2") (ready #\I)))))
+(define c21 (pg-connect-transport t21 "u" "d" "p"))
+(define p21 (pg-pool-open 1 (lambda () c21) '((health-check-ms . 5))))
+(pg-with-connection p21 (lambda (c) (pg-query-one c "SELECT 1")))
+(fiber:sleep 10)
+(write (pg-rows (pg-with-connection p21 (lambda (c) (pg-query-one c "SELECT 2"))))) (newline)
+(write (sent-types t21)) (newline)
+(write (sent-queries t21)) (newline)
+(write (pg-pool-metrics p21)) (newline)
+(pg-pool-close p21)
+
+(display "")

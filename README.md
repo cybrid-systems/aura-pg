@@ -45,14 +45,16 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
   '((wait-ms . 30000)          ; 借出等待，默认 30 s
     (idle-ms . 60000)          ; 空闲超过 60 s 的连接借出前关闭重建
     (max-lifetime-ms . 1800000); 连接存活上限 30 min
-    (health-check . #t)        ; 复用前 ping（默认开）
-    (health-check-ms . 5000))))
+    (health-check . 'lazy)     ; 默认：热复用不发查询，仅本地探测；空闲超过 health-check-ms 才 ping
+    (health-check-ms . 5000))))  ; 懒 ping 的空闲阈值，也是 ping 超时
 (pg-pool-maintain pool)        ; 顺手关掉已空闲/过期/已断开的空闲连接
 ```
 
 池没有后台 fiber：空闲超时和存活上限在下次借出或 `pg-pool-maintain` 时生效。归还时不是 idle（事务中或失败事务后）或已关闭的连接会直接关掉，槽位下次借出时重连。`pg-ping` 可单独用来做健康检查（空查询，可选超时毫秒）。
 
-扩展查询可以按连接缓存 Parse 结果：同一 SQL 第二次起只发 Bind/Describe/Execute/Sync，不再 Parse。
+默认 `health-check` 是 `'lazy`：热复用的连接不发 `pg-ping`（不增加 roundtrip），只做一次 0ms 本地 socket 探测（发现已关闭就地重建，不丢已到达的异步 NOTIFY 字节）；连接空闲达到 `health-check-ms` 后才用空查询 ping。`(health-check . #t)` 保持旧的每次复用前 ping，`(health-check . #f)` 关闭检查。若复用连接在任何服务端回复前已断开，`pg-with-connection` 会丢弃它并在新连接上重试一次，不把坏连接交给业务请求。`(pg-pool-metrics pool)` 暴露累计 `roundtrips`/`pings`/`reuses`/`opens`/`probes`，`(pg-stats conn)` 暴露单连接 `roundtrips`/`pings`/`ready`/`errors`。
+
+扩展查询可以按连接缓存 Parse 结果：第一次 `pg-execute-cached` 把 Parse/Bind/Describe/Execute/Sync 一次写出（一个 roundtrip），同一 SQL 第二次起只发 Bind/Describe/Execute/Sync，不再 Parse。
 
 ```scheme
 (pg-execute-cached c "SELECT id, name FROM users WHERE id = $1" (list 42))
@@ -60,6 +62,8 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
 ```
 
 缓存命中后如果服务端说计划失效（如 `ALTER TABLE` 改了结果类型，SQLSTATE `0A000`，或语句被 `DEALLOCATE`，`26000`），会清掉该条缓存、重新 Parse 并重试一次。`pg-prepare` / `pg-execute-prepared` / `pg-deallocate` 用于手动管理命名语句。
+
+单条无参数 SQL 可用 `(pg-query-one c "SELECT 1")` 走简单查询快速路径（返回一个结果）；`pg-query` 仍返回全部结果。`pg-transaction-context` 把 `BEGIN` 与 `SET LOCAL app.tenant_id`/`app.admin` 合并成一条简单查询（一个 roundtrip），`pg-transaction-setup` 接受任意 SQL setup 片段；两者与 `pg-transaction` 一样在提交/回滚和 RLS 语义上保持一致。`pg-quote-literal` 可安全地把字符串值写成 SQL 字面量。
 
 参数类型在第一次 Parse 时由服务端推断，之后同一 SQL 的调用沿用该类型；参数类型会变时请写显式 cast（如 `$1::text`），或改用每次重 Parse 的 `pg-execute`。
 
