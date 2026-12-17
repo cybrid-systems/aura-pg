@@ -30,7 +30,9 @@
     (if (error? img) #f
         (let ((d (lookup img "decode_rows"))
               (s (lookup img "supported"))
-              (v (lookup img "set_vector_oid")))
+              (v (lookup img "set_vector_oid"))
+              (t (lookup img "decode_text_rows")))
           (cond ((or (not d) (not s)) #f)
-                ((not v) (cons d s))
+                ((and v t) (list d s v t))
+                ((not v) (if t (list d s #f t) (cons d s)))
                 (else (list d s v)))))))

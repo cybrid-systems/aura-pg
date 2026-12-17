@@ -41,8 +41,8 @@
 (require "std/string" all:)
 (require "std/bitwise" all:)
 
-(export pg-decode-text pg-decode-row pg-oid pg-decode-binary pg-binary-oid?
-        pg-install-native! pg-native? pg-native-decode pg-native-oid? pg-oids->bytes
+(export pg-decode-text pg-decode-row pg-decode-row-decoders pg-text-decoders pg-decode-row-oids pg-oid pg-decode-binary pg-binary-oid?
+        pg-install-native! pg-native? pg-native-decode pg-native-text? pg-native-text-decode pg-native-oid? pg-oids->bytes
         pg-set-vector-oid! pg-vector-oid pg-vector-oid?
         pg-vector->text pg-text->vector pg-vector->binary pg-binary->vector
         pg-vector-binary pg-vector-binary? pg-vector-binary-oid pg-vector-binary-vec
@@ -193,22 +193,45 @@
       (hex->bytes (substring s 2 (string-length s)))
       (error "pg: bytea must use bytea_output = hex" s)))
 
+(define (pg-as-text raw) (if (bytes? raw) (bytes->string raw) raw))
+
+(define (pg-text-decoder oid)
+  (cond ((= oid 16) (lambda (c) (string=? (pg-as-text c) "t")))
+        ((or (= oid 20) (= oid 21) (= oid 23) (= oid 26))
+         (lambda (c) (number-or-error (pg-as-text c))))
+        ((or (= oid 700) (= oid 701))
+         (lambda (c) (float-text (pg-as-text c))))
+        ((= oid 17) (lambda (c) (decode-bytea (pg-as-text c))))
+        ((or (= oid 1021) (= oid 1022))
+         (lambda (c) (decode-array (pg-as-text c) float-text)))
+        ((or (= oid 1007) (= oid 1016))
+         (lambda (c) (decode-array (pg-as-text c) number-or-error)))
+        ((pg-vector-oid? oid) (lambda (c) (pg-text->vector (pg-as-text c))))
+        (else pg-as-text)))
+
+(define (pg-text-decoders oids) (map pg-text-decoder oids))
+
 (define (pg-decode-text oid raw)
   (if (eq? raw 'null)
       'null
-      (let ((s (if (bytes? raw) (bytes->string raw) raw)))
-        (cond ((= oid 16) (string=? s "t"))
-              ((or (= oid 20) (= oid 21) (= oid 23) (= oid 26)) (number-or-error s))
-              ((or (= oid 700) (= oid 701)) (float-text s))
-              ((= oid 17) (decode-bytea s))
-              ((or (= oid 1021) (= oid 1022)) (decode-array s float-text))
-              ((or (= oid 1007) (= oid 1016)) (decode-array s number-or-error))
-              ((pg-vector-oid? oid) (pg-text->vector s))
-              (else s)))))
+      ((pg-text-decoder oid) raw)))
+
+(define (pg-decode-row-decoders decoders columns)
+  (let loop ((ds decoders) (cs columns) (acc (list)))
+    (if (null? ds)
+        (reverse acc)
+        (let ((c (car cs)))
+          (loop (cdr ds) (cdr cs)
+                (cons (if (eq? c 'null) 'null ((car ds) c)) acc))))))
+
+(define (pg-decode-row-oids oids columns)
+  (pg-decode-row-decoders (pg-text-decoders oids) columns))
 
 (define (pg-decode-row fields columns)
   (map (lambda (f c)
-         (cons (cdr (assq 'name f)) (pg-decode-text (cdr (assq 'type-oid f)) c)))
+         (cons (cdr (assq 'name f))
+               (if (eq? c 'null) 'null
+                   ((pg-text-decoder (cdr (assq 'type-oid f))) c))))
        fields columns))
 
 ; ── binary format ───────────────────────────────────────────────────
@@ -354,6 +377,7 @@
 (define native-decode #f)
 (define native-supported #f)
 (define native-set-vector-oid #f)
+(define native-text-decode #f)
 
 (define (tell-native-vector-oid! oid)
   (when native-set-vector-oid
@@ -386,6 +410,8 @@
          (set! native-supported (cadr nat))
          (set! native-set-vector-oid
                (if (and (>= (length nat) 3) (procedure? (list-ref nat 2))) (list-ref nat 2) #f))
+         (set! native-text-decode
+               (if (and (>= (length nat) 4) (procedure? (list-ref nat 3))) (list-ref nat 3) #f))
          (push-vector-oids-to-native!))
         ((and (pair? nat) (procedure? (car nat)) (procedure? (cdr nat)))
          (set! native-decode (car nat))
@@ -394,6 +420,7 @@
   (if native-decode #t #f))
 
 (define (pg-native?) (if native-decode #t #f))
+(define (pg-native-text?) (if native-text-decode #t #f))
 (define (pg-native-oid? oid) (and native-supported (= 1 (native-supported oid))))
 
 ; type OIDs as big-endian u32s, the layout decode_rows reads
@@ -404,3 +431,4 @@
           (begin (bytes-set! b (* 4 i) (car os) 'u32be) (loop (+ i 1) (cdr os)))))))
 
 (define (pg-native-decode buf off oids) (native-decode buf off oids 'null))
+(define (pg-native-text-decode buf off oids) (native-text-decode buf off oids 'null))

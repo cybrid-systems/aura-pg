@@ -945,6 +945,189 @@ static aura_v pg_decode_rows(const aura_v* args, size_t nargs) {
     return g_host->make_vector(out, 2);
 }
 
+/* Text-format DataRows (simple Query): the same a scalar fast path as
+ * aura-pg's pg-decode-text, for OIDs whose text representation is the
+ * value. Arrays/bytea/vector return to the Aura path via the Aura-side
+ * format guard. */
+static int is_text_supported(uint32_t oid) {
+    if (g_nvec != 0 && is_vector_oid(oid))
+        return 0;
+    switch (oid) {
+    case 17: case 1007: case 1016: case 1021: case 1022:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+static int parse_i64_text(const uint8_t* p, int32_t len, int64_t* out) {
+    int i = 0, neg = 0;
+    uint64_t v = 0;
+    if (len <= 0)
+        return 0;
+    if (p[0] == '-') { neg = 1; i = 1; }
+    else if (p[0] == '+') i = 1;
+    if (i >= len)
+        return 0;
+    for (; i < len; ++i) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0;
+        v = v * 10u + (uint64_t)(p[i] - '0');
+        if (v > 9223372036854775807ULL + (uint64_t)neg)
+            return 0;
+    }
+    *out = neg ? -(int64_t)v : (int64_t)v;
+    return 1;
+}
+
+static aura_v text_column_value(decoder* dc, uint32_t oid, const uint8_t* p, int32_t len) {
+    int64_t iv;
+    char buf[80];
+    char* end = 0;
+    double dv;
+    switch (oid) {
+    case 16:
+        if (len != 1) break;
+        return (p[0] == 't') ? (aura_v)AURA_V_TRUE : (aura_v)AURA_V_FALSE;
+    case 20: case 21: case 23: case 26:
+        if (!parse_i64_text(p, len, &iv)) {
+            dc->err = "pg: bad numeric text";
+            return 0;
+        }
+        return g_host->make_int(iv);
+    case 700: case 701:
+        if (len <= 0 || (size_t)len >= sizeof buf) {
+            dc->err = "pg: bad float text";
+            return 0;
+        }
+        memcpy(buf, p, (size_t)len);
+        buf[len] = 0;
+        if (strcmp(buf, "NaN") == 0 || strcmp(buf, "nan") == 0)
+            return g_host->make_float((double)(0.0 / 0.0));
+        if (strcmp(buf, "Infinity") == 0 || strcmp(buf, "inf") == 0)
+            return g_host->make_float((double)(1.0 / 0.0));
+        if (strcmp(buf, "-Infinity") == 0 || strcmp(buf, "-inf") == 0)
+            return g_host->make_float((double)(-1.0 / 0.0));
+        dv = strtod(buf, &end);
+        if (!end || *end != 0) {
+            dc->err = "pg: bad float text";
+            return 0;
+        }
+        return g_host->make_float(dv);
+    default:
+        return string_value(p, (size_t)len);
+    }
+    dc->err = "pg: bad text column length";
+    return 0;
+}
+
+static aura_v pg_decode_text_rows(const aura_v* args, size_t nargs) {
+    aura_bytes_view buf, oidv;
+    int64_t off = 0;
+    size_t ncols, pos, cap = 256, nrows = 0;
+    uint32_t* oids;
+    aura_v* cols;
+    aura_v* rows;
+    aura_v out[2];
+    decoder dc;
+    size_t i;
+    int use_rows;
+    size_t stride;
+    if (nargs != 4 || g_host->bytes_view(args[0], &buf) != 0 || g_host->as_int(args[1], &off) != 0 ||
+        g_host->bytes_view(args[2], &oidv) != 0 || off < 0 || (size_t)off > buf.len || oidv.len % 4 != 0)
+        return fail("pg: decode_text_rows expects buf off oids null");
+    ncols = oidv.len / 4;
+    if (ncols > MAX_COLS)
+        return fail("pg: too many columns");
+    oids = malloc(sizeof *oids * (ncols + 1));
+    cols = malloc(sizeof *cols * (ncols + 1));
+    use_rows = has_make_rows() && ncols > 0;
+    stride = use_rows ? ncols : 1;
+    rows = malloc(sizeof *rows * cap * stride);
+    if (!oids || !cols || !rows) {
+        free(oids);
+        free(cols);
+        free(rows);
+        return fail("pg: out of memory");
+    }
+    for (i = 0; i < ncols; ++i) {
+        oids[i] = rd_u32(oidv.data + 4 * i);
+        if (!is_text_supported(oids[i])) {
+            free(oids);
+            free(cols);
+            free(rows);
+            return fail("pg: text decode unsupported for type oid");
+        }
+    }
+    dc.null = args[3];
+    dc.err = 0;
+    pos = (size_t)off;
+    while (pos + 5 <= buf.len && buf.data[pos] == 'D') {
+        uint32_t mlen = rd_u32(buf.data + pos + 1);
+        const uint8_t* body = buf.data + pos + 5;
+        size_t end, c;
+        int16_t n;
+        if (mlen < 6 || pos + 1 + (size_t)mlen > buf.len)
+            break;
+        end = pos + 1 + (size_t)mlen;
+        n = rd_s16(body);
+        if (n < 0 || (size_t)n != ncols) {
+            free(oids);
+            free(cols);
+            free(rows);
+            return fail("pg: DataRow column count does not match the RowDescription");
+        }
+        c = pos + 7;
+        for (i = 0; i < ncols; ++i) {
+            int32_t len;
+            if (c + 4 > end)
+                break;
+            len = rd_s32(buf.data + c);
+            c += 4;
+            if (len < 0) {
+                cols[i] = dc.null;
+                continue;
+            }
+            if (c + (size_t)len > end)
+                break;
+            cols[i] = text_column_value(&dc, oids[i], buf.data + c, len);
+            if (dc.err)
+                break;
+            c += (size_t)len;
+        }
+        if (dc.err || i != ncols) {
+            free(oids);
+            free(cols);
+            free(rows);
+            return fail(dc.err ? dc.err : "pg: malformed DataRow");
+        }
+        if (nrows == cap) {
+            aura_v* grown = realloc(rows, sizeof *rows * cap * 2 * stride);
+            if (!grown) {
+                free(oids);
+                free(cols);
+                free(rows);
+                return fail("pg: out of memory");
+            }
+            rows = grown;
+            cap *= 2;
+        }
+        if (use_rows) {
+            memcpy(rows + nrows * ncols, cols, sizeof *cols * ncols);
+            ++nrows;
+        } else {
+            rows[nrows++] = g_host->make_list(cols, ncols);
+        }
+        pos = end;
+    }
+    out[0] = use_rows ? make_rows_now(rows, nrows, ncols) : g_host->make_list(rows, nrows);
+    out[1] = g_host->make_int((int64_t)pos);
+    free(oids);
+    free(cols);
+    free(rows);
+    return g_host->make_vector(out, 2);
+}
+
 static aura_v pg_set_vector_oid(const aura_v* args, size_t nargs) {
     int64_t oid = 0;
     int i;
@@ -984,6 +1167,7 @@ int aura_ext_init(const aura_host_api* host, void (*reg)(const aura_prim_desc*))
         host->make_vector == 0)
         return -1; /* needs aura#5841; aura-pg falls back to the Aura decoder */
     publish(reg, "decode_rows", "(Bytes Int Bytes Any) -> Vector", 0, pg_decode_rows);
+    publish(reg, "decode_text_rows", "(Bytes Int Bytes Any) -> Vector", 0, pg_decode_text_rows);
     publish(reg, "supported", "(Int) -> Int", AURA_EXT_PURE, pg_supported);
     publish(reg, "set_vector_oid", "(Int) -> Int", 0, pg_set_vector_oid);
     return 0;
