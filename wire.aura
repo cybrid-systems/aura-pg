@@ -34,6 +34,7 @@
         pg-execute-message pg-sync-message pg-flush-message
         pg-close-message pg-terminate-message pg-copy-data-message
         pg-copy-done-message pg-copy-fail-message pg-param->text
+        pg-extended-frame pg-desc-exec-sync-bytes
         pg-split-message pg-decode-message pg-field
         pg-protocol-version)
 
@@ -150,13 +151,15 @@
     out))
 
 (define (pg-query-message sql)
-  (let* ((b (as-bytes sql)) (n (bytes-length b))
-         (body-len (+ n 1)) (out (make-bytes (+ 5 body-len) 0)))
-    (bytes-set! out 0 (char->integer #\Q))
-    (write-u32! out 1 (+ 4 body-len))
-    (when (> n 0) (bytes-copy! out 5 b))
-    (bytes-set! out (+ 5 n) 0)
-    out))
+  (if (pg-native-full?)
+      (pg-native-encode-query sql)
+      (let* ((b (as-bytes sql)) (n (bytes-length b))
+             (body-len (+ n 1)) (out (make-bytes (+ 5 body-len) 0)))
+        (bytes-set! out 0 (char->integer #\Q))
+        (write-u32! out 1 (+ 4 body-len))
+        (when (> n 0) (bytes-copy! out 5 b))
+        (bytes-set! out (+ 5 n) 0)
+        out)))
 
 (define (pg-parse-message name sql oids)
   (let* ((nb (as-bytes name)) (sb (as-bytes sql))
@@ -315,6 +318,83 @@
     (write-u32! out 1 (+ 4 body-len))
     (when (> n 0) (bytes-copy! out 5 b))
     (bytes-set! out (+ 5 n) 0)
+    out))
+
+
+; Constant 21-byte suffix: Describe('P',"") + Execute("",0) + Sync (#28).
+(define pg-desc-exec-sync-bytes
+  (bytes-append (pg-describe-message 'portal "")
+                (pg-execute-message "" 0)
+                (pg-sync-message)))
+
+; Pack optional Parse + Bind + Describe('P',"") + Execute("",0) + Sync into
+; one contiguous bytes buffer (#28). sql-or-false is #f for cache-hit/prepared
+; executions (no Parse frame).
+(define (pg-extended-frame name sql-or-false oids params result-format)
+  (let* ((nb (as-bytes name)) (nl (bytes-length nb))
+         (sb (if sql-or-false (as-bytes sql-or-false) #f))
+         (sl (if sb (bytes-length sb) 0))
+         (no (if sb (length oids) 0))
+         (parse-body (if sb (+ nl 1 sl 1 2 (* 4 no)) 0))
+         (parse-len (if sb (+ 5 parse-body) 0))
+         (np (length params))
+         (binary? (params-any-binary? params))
+         (fmt-len (if binary? (+ 2 (* 2 np)) 2))
+         (payloads (map param-payload params))
+         (payload-len (let loop ((ps payloads) (n 0))
+                        (if (null? ps) n
+                            (loop (cdr ps) (+ n (param-payload-size (car ps)))))))
+         (res-bin? (= result-format 1))
+         (res-len (if res-bin? 4 2))
+         (bind-body (+ 1 nl 1 fmt-len 2 payload-len res-len))
+         (bind-len (+ 5 bind-body))
+         (tail-len (bytes-length pg-desc-exec-sync-bytes))
+         (out (make-bytes (+ parse-len bind-len tail-len) 0)))
+    (when sb
+      (bytes-set! out 0 (char->integer #\P))
+      (write-u32! out 1 (+ 4 parse-body))
+      (when (> nl 0) (bytes-copy! out 5 nb))
+      (bytes-set! out (+ 5 nl) 0)
+      (let ((o2 (+ 6 nl)))
+        (when (> sl 0) (bytes-copy! out o2 sb))
+        (bytes-set! out (+ o2 sl) 0)
+        (let ((o3 (+ o2 sl 1)))
+          (write-u16! out o3 no)
+          (let loop ((os oids) (o (+ o3 2)))
+            (unless (null? os)
+              (write-u32! out o (car os))
+              (loop (cdr os) (+ o 4)))))))
+    (bytes-set! out parse-len (char->integer #\B))
+    (write-u32! out (+ parse-len 1) (+ 4 bind-body))
+    (bytes-set! out (+ parse-len 5) 0) ; portal = ""
+    (when (> nl 0) (bytes-copy! out (+ parse-len 6) nb))
+    (bytes-set! out (+ parse-len 6 nl) 0)
+    (let ((off (+ parse-len 7 nl)))
+      (if binary?
+          (begin
+            (write-u16! out off np)
+            (let loop ((ps params) (o (+ off 2)))
+              (unless (null? ps)
+                (write-u16! out o (if (pg-vector-param-binary? (car ps)) 1 0))
+                (loop (cdr ps) (+ o 2)))))
+          (write-u16! out off 0))
+      (let ((po (+ off fmt-len)))
+        (write-u16! out po np)
+        (let loop ((ps payloads) (o (+ po 2)))
+          (unless (null? ps)
+            (let ((p (car ps)))
+              (if (eq? p 'null)
+                  (begin (write-u32! out o -1)
+                         (loop (cdr ps) (+ o 4)))
+                  (let ((len (bytes-length p)))
+                    (write-u32! out o len)
+                    (when (> len 0) (bytes-copy! out (+ o 4) p))
+                    (loop (cdr ps) (+ o 4 len)))))))
+        (let ((ro (+ po 2 payload-len)))
+          (if res-bin?
+              (begin (write-u16! out ro 1) (write-u16! out (+ ro 2) 1))
+              (write-u16! out ro 0)))))
+    (bytes-copy! out (+ parse-len bind-len) pg-desc-exec-sync-bytes)
     out))
 
 ; ── backend messages ────────────────────────────────────────────────

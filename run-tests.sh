@@ -61,4 +61,34 @@ if [ "${AURA_PG_BENCH:-0}" = 1 ]; then
     rm -rf "$APP"
   fi
 fi
+
+# When the optional native extension is built (or AURA_PG_EXT is set), verify
+# native_full_test.aura and client_test.aura under full-path native mode (#28).
+NATIVE_SO=${AURA_PG_EXT:-$(pwd)/native/libaura_pg_ext.so}
+if [ -f "$NATIVE_SO" ]; then
+  ROOT=$(pwd)
+  APP=$(mktemp -d "${TMPDIR:-/tmp}/pg-native-test.XXXXXX")
+  printf '[package]\nname = "pg-native-test"\nversion = "0.0.0"\n\n[allow-native]\npg-native = true\n' > "$APP/aura.toml"
+  cp tests/native_full_test.aura "$APP/"
+  {
+    echo '(require "aura-pg/decode" all:)'
+    echo '(require "pg-native/native" all:)'
+    echo '(unless (pg-install-native! (pg-native-load)) (error "pg-native-load failed"))'
+    cat tests/client_test.aura
+  } > "$APP/client_native_test.aura"
+  ( cd "$APP" && "$AURA" add aura-pg --path "$ROOT" >/dev/null && "$AURA" add pg-native --path "$ROOT/native" >/dev/null )
+  out=$( cd "$APP" && AURA_PG_EXT="$NATIVE_SO" "$AURA" run --grant network,ffi native_full_test.aura 2>&1 | grep -v '^aura: \(preset\|project\)=' )
+  case "$out" in
+    *"ALL NATIVE FULL TESTS PASSED"*) echo "ok   native_full" ;;
+    *) echo "FAIL native_full"; printf '%s\n' "$out" | head -20; fail=1 ;;
+  esac
+  out=$( cd "$APP" && AURA_PG_EXT="$NATIVE_SO" "$AURA" run --grant network,ffi client_native_test.aura 2>&1 | grep -v '^aura: \(preset\|project\)=' )
+  if [ "$out" = "$(cat "tests/expected/client.out")" ]; then
+    echo "ok   client (native)"
+  else
+    echo "FAIL client (native)"; printf '%s\n' "$out" | diff "tests/expected/client.out" - | head -20; fail=1
+  fi
+  rm -rf "$APP"
+fi
+
 exit $fail

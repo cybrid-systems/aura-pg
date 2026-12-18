@@ -43,6 +43,9 @@
 
 (export pg-decode-text pg-decode-row pg-decode-row-decoders pg-text-decoders pg-decode-row-oids pg-oid pg-decode-binary pg-binary-oid?
         pg-install-native! pg-native? pg-native-decode pg-native-text? pg-native-text-decode pg-native-oid? pg-oids->bytes
+        pg-native-full? pg-native-buf-new pg-native-buf-push pg-native-buf-drain pg-native-buf-len
+        pg-native-encode-query pg-native-collect-buf pg-native-tcp-query pg-native-tcp-roundtrip pg-native-tcp-probe
+        pg-native-sbuf-reset pg-native-sbuf-param pg-native-encode-exec-sbuf pg-native-tcp-exec-sbuf
         pg-set-vector-oid! pg-vector-oid pg-vector-oid?
         pg-vector->text pg-text->vector pg-vector->binary pg-binary->vector
         pg-vector-binary pg-vector-binary? pg-vector-binary-oid pg-vector-binary-vec
@@ -378,6 +381,7 @@
 (define native-supported #f)
 (define native-set-vector-oid #f)
 (define native-text-decode #f)
+(define native-full #f)
 
 (define (tell-native-vector-oid! oid)
   (when native-set-vector-oid
@@ -403,7 +407,8 @@
       (loop (cdr os)))))
 
 ; nat is (decode_rows . supported), or a list
-; (decode_rows supported [set_vector_oid]) from a newer pg-native.
+; (decode_rows supported [set_vector_oid [decode_text_rows [full-vec]]])
+; from pg-native.
 (define (pg-install-native! nat)
   (cond ((and (list? nat) (>= (length nat) 2) (procedure? (car nat)) (procedure? (cadr nat)))
          (set! native-decode (car nat))
@@ -412,15 +417,22 @@
                (if (and (>= (length nat) 3) (procedure? (list-ref nat 2))) (list-ref nat 2) #f))
          (set! native-text-decode
                (if (and (>= (length nat) 4) (procedure? (list-ref nat 3))) (list-ref nat 3) #f))
+         (set! native-full
+               (if (and (>= (length nat) 5) (vector? (list-ref nat 4)) (= (vector-length (list-ref nat 4)) 13))
+                   (list-ref nat 4)
+                   #f))
          (push-vector-oids-to-native!))
         ((and (pair? nat) (procedure? (car nat)) (procedure? (cdr nat)))
          (set! native-decode (car nat))
          (set! native-supported (cdr nat))
-         (set! native-set-vector-oid #f)))
+         (set! native-set-vector-oid #f)
+         (set! native-text-decode #f)
+         (set! native-full #f)))
   (if native-decode #t #f))
 
 (define (pg-native?) (if native-decode #t #f))
 (define (pg-native-text?) (if native-text-decode #t #f))
+(define (pg-native-full?) (if native-full #t #f))
 (define (pg-native-oid? oid) (and native-supported (= 1 (native-supported oid))))
 
 ; type OIDs as big-endian u32s, the layout decode_rows reads
@@ -432,3 +444,17 @@
 
 (define (pg-native-decode buf off oids) (native-decode buf off oids 'null))
 (define (pg-native-text-decode buf off oids) (native-text-decode buf off oids 'null))
+
+(define (pg-native-buf-new) ((vector-ref native-full 0)))
+(define (pg-native-buf-push b chunk) ((vector-ref native-full 1) b chunk))
+(define (pg-native-buf-drain b) ((vector-ref native-full 2) b))
+(define (pg-native-buf-len b) ((vector-ref native-full 3) b))
+(define (pg-native-encode-query sql) ((vector-ref native-full 4) sql))
+(define (pg-native-collect-buf b null-sym) ((vector-ref native-full 5) b null-sym))
+(define (pg-native-tcp-query b fd timeout-ms sql null-sym) ((vector-ref native-full 6) b fd timeout-ms sql null-sym))
+(define (pg-native-tcp-roundtrip b fd timeout-ms frame null-sym) ((vector-ref native-full 7) b fd timeout-ms frame null-sym))
+(define (pg-native-tcp-probe b fd) ((vector-ref native-full 8) b fd))
+(define (pg-native-sbuf-reset b) ((vector-ref native-full 9) b))
+(define (pg-native-sbuf-param b val null-sym) ((vector-ref native-full 10) b val null-sym))
+(define (pg-native-encode-exec-sbuf b name sql-or-false res-bin) ((vector-ref native-full 11) b name sql-or-false res-bin))
+(define (pg-native-tcp-exec-sbuf b fd timeout-ms name sql-or-false res-bin null-sym) ((vector-ref native-full 12) b fd timeout-ms name sql-or-false res-bin null-sym))

@@ -1,13 +1,11 @@
-; pg-native/native — loads the optional binary DataRow decoder
-; (pg_ext.c through aura_ext) for aura-pg (aura-pg#7).
+; pg-native/native — loads the optional native protocol/decoder extension
+; (pg_ext.c through aura_ext) for aura-pg (aura-pg#7, aura-pg#28).
 ;
-;   (pg-native-load [path]) → (decode_rows supported [set_vector_oid]) | #f
+;   (pg-native-load [path]) → (decode_rows supported [set_vector_oid [decode_text_rows [full-vec]]]) | #f
 ;     path defaults to $AURA_PG_EXT, then native/libaura_pg_ext.so
 ;     (relative to the working directory). #f when the library is missing, fails to load, or the host
-;     predates aura#5841 (aura_ext_init refuses). A library without
-;     set_vector_oid returns the pair (decode_rows . supported). Hand the
-;     result to aura-pg/decode's pg-install-native!. set_vector_oid registers
-;     a database's pgvector OID so decode_rows accepts that column.
+;     predates aura#5841 (aura_ext_init refuses). Hand the result to
+;     aura-pg/decode's pg-install-native!.
 ;
 ; Needs the ffi grant and [allow-native] pg-native = true.
 (require "std/ffi" all:)
@@ -20,10 +18,28 @@
     (if (and e (not (string=? e ""))) e "native/libaura_pg_ext.so")))
 
 ; ext:func throws (it does not return an error value) when the library has
-; no symbol of that name. Older libaura_pg_ext.so builds predate set_vector_oid.
+; no symbol of that name. Older libaura_pg_ext.so builds predate newer symbols.
 (define (lookup img name)
   (try (let ((f (ext:func img name))) (if (or (error? f) (not (procedure? f))) #f f))
        (catch (e) #f)))
+
+(define (lookup-full img)
+  (let ((bn (lookup img "buf_new"))
+        (bp (lookup img "buf_push"))
+        (bd (lookup img "buf_drain"))
+        (bl (lookup img "buf_len"))
+        (eq (lookup img "encode_query"))
+        (cb (lookup img "collect_buf"))
+        (tq (lookup img "tcp_query"))
+        (tr (lookup img "tcp_roundtrip"))
+        (tp (lookup img "tcp_probe"))
+        (sr (lookup img "sbuf_reset"))
+        (sp (lookup img "sbuf_param"))
+        (ee (lookup img "encode_exec_sbuf"))
+        (te (lookup img "tcp_exec_sbuf")))
+    (if (and bn bp bd bl eq cb tq tr tp sr sp ee te)
+        (vector bn bp bd bl eq cb tq tr tp sr sp ee te)
+        #f)))
 
 (define (pg-native-load . path)
   (let ((img (ext:load (if (pair? path) (car path) (default-path)) "pg-native")))
@@ -31,8 +47,10 @@
         (let ((d (lookup img "decode_rows"))
               (s (lookup img "supported"))
               (v (lookup img "set_vector_oid"))
-              (t (lookup img "decode_text_rows")))
+              (t (lookup img "decode_text_rows"))
+              (full (lookup-full img)))
           (cond ((or (not d) (not s)) #f)
+                (full (list d s v t full))
                 ((and v t) (list d s v t))
                 ((not v) (if t (list d s #f t) (cons d s)))
                 (else (list d s v)))))))

@@ -1,0 +1,165 @@
+; tests/native_full_test.aura — full-path native protocol/decoder tests (aura-pg#28).
+; Run inside a temp project with [allow-native] pg-native = true and --grant network,ffi.
+(require "std/bytes" all:)
+(require "std/string" all:)
+(require "aura-pg/wire" all:)
+(require "aura-pg/decode" all:)
+(require "aura-pg/client" all:)
+(require "aura-pg/pool" all:)
+(require "pg-native/native" all:)
+
+(define (assert! cond msg)
+  (unless cond (error (string-append "FAIL: " msg))))
+
+(assert! (pg-install-native! (pg-native-load)) "pg-install-native! failed")
+(assert! (pg-native-full?) "pg-native-full? must be #t")
+
+(define (msg type body) (pg-message type body))
+(define (ready s) (msg #\Z (list (char->integer s))))
+(define (cstr s) (pg-cstring s))
+(define (rowdesc cols) ; cols: list of (name oid format)
+  (msg #\T (append (pg-int16 (length cols))
+                   (apply append
+                          (map (lambda (c)
+                                 (append (cstr (car c)) (pg-int32 0) (pg-int16 0)
+                                         (pg-int32 (cadr c)) (pg-int16 -1) (pg-int32 -1)
+                                         (pg-int16 (caddr c))))
+                               cols)))))
+(define (datarow vals) ; vals: strings, bytes, or 'null
+  (msg #\D (append (pg-int16 (length vals))
+                   (apply append
+                          (map (lambda (v)
+                                 (cond ((eq? v 'null) (pg-int32 -1))
+                                       ((bytes? v) (append (pg-int32 (bytes-length v)) (bytes->list v)))
+                                       (else (let ((b (bytes->list (string->bytes v))))
+                                               (append (pg-int32 (length b)) b)))))
+                               vals)))))
+(define (complete tag) (msg #\C (cstr tag)))
+(define (errmsg code text)
+  (msg #\E (append (list (char->integer #\S)) (cstr "ERROR")
+                   (list (char->integer #\C)) (cstr code)
+                   (list (char->integer #\M)) (cstr text)
+                   (list 0))))
+(define (notify pid ch payload) (msg #\A (append (pg-int32 pid) (cstr ch) (cstr payload))))
+
+(define (scripted chunks)
+  (let ((sent (list)) (left chunks))
+    (list (cons 'send (lambda (b) (set! sent (cons b sent))))
+          (cons 'recv (lambda (ms)
+                        (if (null? left) (if ms 'timeout #f)
+                            (let ((c (car left))) (set! left (cdr left)) c))))
+          (cons 'close (lambda () #t))
+          (cons 'sent (lambda () (reverse sent))))))
+
+(define handshake
+  (bytes-append (msg #\R (pg-int32 0))
+                (msg #\S (append (cstr "server_version") (cstr "17.0")))
+                (msg #\K (append (pg-int32 4242) (pg-int32 1)))
+                (ready #\I)))
+
+; 1. Text full-type decoding: bool, int, float, text, null, bytea, int4[], float8[], empty array, pgvector
+(pg-set-vector-oid! 16385)
+(define reply-types
+  (bytes-append
+   (rowdesc (list (list "b" 16 0) (list "i" 23 0) (list "f" 701 0) (list "s" 25 0)
+                  (list "raw" 17 0) (list "ia" 1007 0) (list "fa" 1022 0)
+                  (list "empty" 1007 0) (list "vec" 16385 0)))
+   (datarow (list "t" "-42" "2.5" "héllo" "\\xdeadbeef" "{1,NULL,3}" "{1.5,-2.5}" "{}" "[1,2.5,-3]"))
+   (datarow (list "f" 'null "inf" 'null 'null 'null 'null 'null 'null))
+   (complete "SELECT 2")
+   (ready #\I)))
+
+; Split into tiny chunks to test C buffer reassembly across arbitrary boundaries
+(define (split-chunks b step)
+  (let ((n (bytes-length b)))
+    (let loop ((i 0) (acc (list)))
+      (if (>= i n) (reverse acc)
+          (let ((j (if (> (+ i step) n) n (+ i step))))
+            (loop j (cons (bytes-slice b i j) acc)))))))
+
+(define c1 (pg-connect-transport (scripted (cons handshake (split-chunks reply-types 7))) "u" "d" "p"))
+(define r1 (pg-query-one c1 "SELECT types"))
+(assert! (equal? (pg-tag r1) "SELECT 2") "tag mismatch")
+(assert! (equal? (pg-columns r1) (list "b" "i" "f" "s" "raw" "ia" "fa" "empty" "vec")) "columns mismatch")
+(define rows1 (pg-rows r1))
+(assert! (= (length rows1) 2) "row count")
+(define row0 (car rows1))
+(assert! (eq? (list-ref row0 0) #t) "bool true")
+(assert! (= (list-ref row0 1) -42) "int4 -42")
+(assert! (= (list-ref row0 2) 2.5) "float8 2.5")
+(assert! (equal? (list-ref row0 3) "héllo") "utf8 text")
+(assert! (equal? (bytes->list (list-ref row0 4)) (list 222 173 190 239)) "bytea hex")
+(assert! (equal? (list-ref row0 5) (vector 1 'null 3)) "int4[] with NULL")
+(assert! (equal? (list-ref row0 6) (vector 1.5 -2.5)) "float8[]")
+(assert! (equal? (list-ref row0 7) (vector)) "empty array")
+(assert! (equal? (list-ref row0 8) (vector 1.0 2.5 -3.0)) "text pgvector")
+(define row1 (cadr rows1))
+(assert! (eq? (list-ref row1 0) #f) "bool false")
+(assert! (eq? (list-ref row1 1) 'null) "int4 null")
+(assert! (= (list-ref row1 2) (/ 1.0 0.0)) "float8 inf")
+; Lazy pg-fields exact structure
+(define flds1 (pg-fields r1))
+(assert! (= (length flds1) 9) "pg-fields length")
+(assert! (equal? (cdr (assq 'name (car flds1))) "b") "pg-fields name")
+(assert! (= (cdr (assq 'type-oid (car flds1))) 16) "pg-fields oid")
+(assert! (= (cdr (assq 'format (car flds1))) 0) "pg-fields format")
+
+; 2. Binary result format + binary pgvector parameter fallback in pg-execute-cached
+(define vec-bin (pg-vector->binary (vector 1.0 -2.5 3.25)))
+(define bin-reply
+  (bytes-append
+   (msg #\1 (list)) (msg #\2 (list))
+   (rowdesc (list (list "id" 23 1) (list "v" 16385 1)))
+   (datarow (list (make-bytes (list 0 0 0 7)) vec-bin))
+   (complete "SELECT 1")
+   (ready #\I)))
+(define t2 (scripted (list handshake bin-reply)))
+(define c2 (pg-connect-transport t2 "u" "d" "p"))
+(define r2 (pg-execute-cached c2 "SELECT id, v FROM t WHERE v <=> $1" (list (vector 1.0 2.0 3.0)) 'binary))
+(assert! (equal? (pg-rows r2) (list (list 7 (vector 1.0 -2.5 3.25)))) "binary vector decode")
+
+; 3. Local decode error drains to ReadyForQuery and keeps connection usable
+(define bad-reply
+  (bytes-append (rowdesc (list (list "n" 23 0)))
+                (datarow (list "not-an-int"))
+                (complete "SELECT 1")
+                (ready #\I)))
+(define good-reply
+  (bytes-append (rowdesc (list (list "n" 23 0)))
+                (datarow (list "99"))
+                (complete "SELECT 1")
+                (ready #\I)))
+(define c3 (pg-connect-transport (scripted (list handshake bad-reply good-reply)) "u" "d" "p"))
+(define err3 (try (pg-query-one c3 "SELECT bad") (catch (e) e)))
+(assert! (string? err3) "decode error raised")
+(assert! (equal? (pg-rows (pg-query-one c3 "SELECT good")) (list (list 99))) "usable after decode error")
+
+; 4. Buffer coherence: pipelined notification followed by pg-wait-notification
+(define reply-plus-note
+  (bytes-append (rowdesc (list (list "x" 23 0)))
+                (datarow (list "1"))
+                (complete "SELECT 1")
+                (ready #\I)
+                (notify 55 "ch1" "after-ready")))
+(define c4 (pg-connect-transport (scripted (list handshake reply-plus-note)) "u" "d" "p"))
+(assert! (equal? (pg-rows (pg-query-one c4 "SELECT 1")) (list (list 1))) "query before note")
+(define n4 (pg-wait-notification c4 100))
+(assert! (equal? (cdr (assq 'payload n4)) "after-ready") "buffered note drained to legacy next")
+
+; 5. Optional real loopback TCP + pool test when AURA_PG_MOCK_PORT is provided
+(define mock-port-s (getenv "AURA_PG_MOCK_PORT"))
+(when (and mock-port-s (not (string=? mock-port-s "")))
+  (let* ((port (string->number mock-port-s))
+         (pool (pg-pool-open 4 (lambda () (pg-connect "127.0.0.1" port "u" "d" "p")))))
+    (let loop ((i 0))
+      (when (< i 20)
+        (let ((rows (pg-with-connection pool
+                      (lambda (c)
+                        (let ((r (pg-query-one c "SELECT CRUD1"))
+                              (e (pg-execute-cached c "SELECT EXT $1 $2 $3 $4" (list "t" "c" i #t))))
+                          (list (length (pg-rows r)) (length (pg-rows e))))))))
+          (assert! (equal? rows (list 1 5)) "loopback TCP pool query/exec"))
+        (loop (+ i 1))))
+    (pg-pool-close pool)))
+
+(display "ALL NATIVE FULL TESTS PASSED") (newline)
