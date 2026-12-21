@@ -9,13 +9,17 @@
 ;
 ; Needs the ffi grant and [allow-native] pg-native = true.
 (require "std/ffi" all:)
+(require "std/io" all:)
 (require "std/string" all:)
 
 (export pg-native-load)
 
 (define (default-path)
   (let ((e (getenv "AURA_PG_EXT")))
-    (if (and e (not (string=? e ""))) e "native/libaura_pg_ext.so")))
+    (cond ((and e (not (string=? e ""))) e)
+          ((file-exists? "native/libaura_pg_ext.so") "native/libaura_pg_ext.so")
+          ((file-exists? "vendor/aura-pg/native/libaura_pg_ext.so") "vendor/aura-pg/native/libaura_pg_ext.so")
+          (else "native/libaura_pg_ext.so"))))
 
 ; ext:func throws (it does not return an error value) when the library has
 ; no symbol of that name. Older libaura_pg_ext.so builds predate newer symbols.

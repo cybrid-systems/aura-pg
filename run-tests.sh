@@ -9,7 +9,7 @@ set -u
 AURA=${AURA:-aura}
 cd "$(dirname "$0")"
 fail=0
-for t in wire scram decode client; do
+for t in wire scram decode client pool; do
   out=$("$AURA" "tests/${t}_test.aura" 2>&1)
   if [ "$out" = "$(cat "tests/expected/$t.out")" ]; then
     echo "ok   $t"

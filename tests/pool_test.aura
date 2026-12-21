@@ -1,0 +1,69 @@
+; aura-pg/tests/pool_test.aura — offline unit tests for blocking channel:recv pool wait (#29)
+(require "aura-pg/pool" all:)
+
+(define (make-mock-conn id)
+  (let ((closed #f))
+    (lambda (msg . args)
+      (cond ((eq? msg 'closed?) closed)
+            ((eq? msg 'status) (if closed "E" "I"))
+            ((eq? msg 'close) (set! closed #t) #t)
+            ((eq? msg 'stats) (list (cons 'roundtrips 0) (cons 'pings 0) (cons 'probes 0)))
+            ((eq? msg 'mark-idle) #t)
+            ((eq? msg 'lease-ready) 0)
+            ((eq? msg 'probe) #t)
+            ((eq? msg 'id) id)
+            (else #f)))))
+
+(define (assert-true name cond)
+  (if cond
+      (begin (display "ok: ") (display name) (newline))
+      (error (string-append "FAIL: " name))))
+
+; 1. wait-ms = 0 immediately fails when exhausted
+(let* ((next-id 0)
+       (p (pg-pool-open 1
+            (lambda () (set! next-id (+ next-id 1)) (make-mock-conn next-id))
+            (list (cons 'wait-ms 0) (cons 'health-check #f))))
+       (l1 (pg-pool-acquire p))
+       (err (try (begin (pg-pool-acquire p) #f)
+                 (catch (e) e))))
+  (assert-true "wait-ms=0 exhausted raises" (and (string? err) (string=? err "pg: pool exhausted")))
+  (pg-pool-release p l1)
+  (pg-pool-close p))
+
+; 2. wait-ms timeout raises "pg: pool exhausted" after ~wait-ms
+(let* ((p (pg-pool-open 1
+            (lambda () (make-mock-conn 1))
+            (list (cons 'wait-ms 40) (cons 'health-check #f))))
+       (l1 (pg-pool-acquire p))
+       (t0 (monotonic-ms))
+       (err (try (begin (pg-pool-acquire p) #f)
+                 (catch (e) e)))
+       (dt (- (monotonic-ms) t0)))
+  (assert-true "timeout raises exhausted" (and (string? err) (string=? err "pg: pool exhausted")))
+  (assert-true "timeout waited >= 30ms" (>= dt 30))
+  (pg-pool-release p l1)
+  (pg-pool-close p))
+
+; 3. blocked waiter wakes up immediately when holder releases slot
+(let* ((p (pg-pool-open 1
+            (lambda () (make-mock-conn 1))
+            (list (cons 'wait-ms 2000) (cons 'health-check #f))))
+       (l1 (pg-pool-acquire p))
+       (done (channel:create 1))
+       (t0 (monotonic-ms)))
+  (fiber:spawn
+    (lambda ()
+      (fiber:sleep 25)
+      (pg-pool-release p l1)
+      (channel:send done 1)))
+  (let* ((l2 (pg-pool-acquire p))
+         (dt (- (monotonic-ms) t0)))
+    (channel:recv done)
+    (assert-true "woken waiter got conn" (not (pg-closed? (pg-lease-conn l2))))
+    (assert-true "woken promptly (< 500ms)" (< dt 500))
+    (pg-pool-release p l2)
+    (pg-pool-close p)))
+
+(display "pool_test ok")
+(newline)

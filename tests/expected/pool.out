@@ -1,0 +1,6 @@
+ok: wait-ms=0 exhausted raises
+ok: timeout raises exhausted
+ok: timeout waited >= 30ms
+ok: woken waiter got conn
+ok: woken promptly (< 500ms)
+pool_test ok
