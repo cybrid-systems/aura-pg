@@ -68,7 +68,7 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
 
 单条无参数 SQL 可用 `(pg-query-one c "SELECT 1")` 走简单查询快速路径（返回一个结果）；`pg-query` 仍返回全部结果。`pg-transaction-context` 把 `BEGIN` 与 `SET LOCAL app.tenant_id`/`app.admin` 合并成一条简单查询（一个 roundtrip），`pg-transaction-setup` 接受任意 SQL setup 片段；两者与 `pg-transaction` 一样在提交/回滚和 RLS 语义上保持一致。`pg-quote-literal` 可安全地把字符串值写成 SQL 字面量。
 
-`(pg-execute-batch conn specs [opts])` 把多条绑定语句打成一条 extended-query pipeline，只在末尾发一次 `Sync`（一次网络往返）。`specs` 每项可为 SQL 字符串、`(sql params [binary])` 或含 `"sql"`/`"params"`/`"binary"` 的 hash；`opts` 支持 `(transaction . #t)`（同一次往返里打包 `BEGIN`/`COMMIT`，服务端任一语句报错时后续消息按 PG 协议跳过，客户端回滚并清空该连接计划缓存后抛错）、`(tenant . "...")`/`(admin . ...)`（同一次往返里打包事务 + `SET LOCAL`），以及 `(binary . #t)`。返回结果列表只包含用户语句，顺序与 `specs` 一致；内部 `BEGIN`/setup/`COMMIT` 不返回。出错后连接会回到 idle 并可复用：
+`(pg-execute-batch conn specs [opts])` 把多条绑定语句打成一条 extended-query pipeline，只在末尾发一次 `Sync`（一次网络往返）。`specs` 每项可为 SQL 字符串、`(sql params [binary])` 或含 `"sql"`/`"params"`/`"binary"` 的 hash；`opts` 支持 `(transaction . #t)`（同一次往返里打包 `BEGIN`/`COMMIT`，服务端任一语句报错时后续消息按 PG 协议跳过，客户端回滚并清空该连接计划缓存后抛错）、`(tenant . "...")`/`(admin . ...)`（同一次往返里打包事务 + `SET LOCAL`）、`(binary . #t)`，以及 `(cache . #f)`（动态 SQL 用 unnamed statement，不把每条文本记入命名计划缓存）。返回结果列表只包含用户语句，顺序与 `specs` 一致；内部 `BEGIN`/setup/`COMMIT` 不返回。出错后连接会回到 idle 并可复用：
 
 ```scheme
 (pg-execute-batch c

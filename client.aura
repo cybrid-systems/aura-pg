@@ -806,6 +806,8 @@
 ;     (tenant . "...")    transaction + SET LOCAL app.tenant_id/app.admin in
 ;     (admin . #t|#f|str) the same pipeline.
 ;     (binary . #t)       request binary result format by default.
+;     (cache . #f)        use the unnamed statement instead of per-SQL named
+;                         prepared cache (for dynamic SQL with literal values).
 ; Internal BEGIN/setup/COMMIT results are not returned; the result list has
 ; one result per user spec, in order. Server errors follow PostgreSQL's
 ; pipeline rule (subsequent messages after an error are skipped until Sync);
@@ -875,6 +877,7 @@
 
 (define (pg-execute-batch conn specs . opts)
   (let* ((default-bin? (batch-opt opts 'binary #f))
+         (cache? (not (eq? (batch-opt opts 'cache #t) #f)))
          (has-tenant? (batch-opt-present? opts 'tenant))
          (has-admin? (batch-opt-present? opts 'admin))
          (has-context? (or has-tenant? has-admin?))
@@ -896,9 +899,9 @@
                 (map (lambda (p)
                        (let* ((sql (car p)) (params (cadr p))
                               (bin? (or default-bin? (caddr p)))
-                              (hit (conn 'cache-get sql))
+                              (hit (and cache? (conn 'cache-get sql)))
                               (fresh? (not hit))
-                              (name (or hit (conn 'new-stmt-name)))
+                              (name (if cache? (or hit (conn 'new-stmt-name)) ""))
                               (oids (if fresh? (parse-oids params) (list)))
                               (res-bin (if bin? 1 0))
                               (frame (bytes-append
@@ -912,7 +915,7 @@
                      used))
                (fresh-list (let loop ((ps plan) (acc (list)))
                              (if (null? ps) (reverse acc)
-                                 (if (cadr (car ps))
+                                 (if (and cache? (cadr (car ps)))
                                      (loop (cdr ps) (cons (list (car (car ps)) (caddr (car ps))) acc))
                                      (loop (cdr ps) acc)))))
                (all-frames (let loop ((ps plan) (acc (list)))
