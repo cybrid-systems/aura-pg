@@ -2,6 +2,13 @@
 
 ## 未发布
 
+连接池容量/预热/归因与 extended pipeline（aura-pg#30、#31）：
+
+- `pg-pool-open` 新增 `max-size`、`min-connections`、`prewarm` 配置（以及 `AURA_PG_POOL_SIZE`/`AURA_PG_POOL_MIN`/`AURA_PG_POOL_PREWARM`/`AURA_PG_POOL_WAIT_MS` 环境变量），默认行为保持兼容；启动预热会把热连接放到空闲队列前端，`pg-pool-maintain` 保持至少 `min-connections` 个常驻连接。池等待改为受锁保护的 FIFO waiter 队列，释放槽位直接交给最早等待者。
+- `pg-pool-metrics` 新增 `wait-count`/`wait-total-ms`/`wait-max-ms`/`queue-length`/`acquires`/`timeouts`/`active`/`idle`，便于压测归因。
+- 新增 `pg-execute-batch`：一帧写入多条 Parse（可缓存）/Bind/Describe/Execute 并在末尾一次 Sync，支持事务、`SET LOCAL` 租户上下文、标量/二进制参数与按顺序结果解码；错误路径读取到 ReadyForQuery、回滚事务、清理计划缓存后抛错，连接可安全复用。同时修复纯 Aura 路径在 binary 结果格式下误用文本 decoder 的问题。
+- 测试：pool 单测覆盖配置/预热/维护保留/等待指标/超时/FIFO；client 单测覆盖事务 batch 一次发送、错误回滚与清理、tenant context 打包；集成覆盖批内事务原子性、错误后连接复用、单 RTT、上下文隔离、预热池并发与指标；run-tests 全绿（wire/scram/decode/client/pool/network denied/ integration/features/native full/client native）。
+
 拟定 0.2.0（代码已在 main 上备好；不打 tag、不写入 aura-index，等维护者明确同意后再发）。`aura.toml` 的 version 仍是 `0.1.0`，避免在获准之前被当成已发布版本。0.2.0 会包含本节全部条目：PostgreSQL 19 CI、pgvector `vector`、以及下面尚未发布的 TLS、COPY、迁移、读写路由、队列、连接池与预编译缓存。
 
 PostgreSQL 19 与 pgvector（aura-pg#21、#22）：

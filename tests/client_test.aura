@@ -292,4 +292,72 @@
 (write (pg-pool-metrics p21)) (newline)
 (pg-pool-close p21)
 
+; 22. #31 extended pipeline batch: BEGIN + 2 statements + COMMIT in one
+; send/Sync; result list excludes internal transaction commands; one roundtrip.
+(define (parse-complete) (msg #\1 (list)))
+(define (bind-complete) (msg #\2 (list)))
+(define (no-data) (msg #\n (list)))
+(define (ext-ok tag) (bytes-append (parse-complete) (bind-complete) (no-data) (complete tag)))
+(define t22 (scripted (list handshake
+                             (bytes-append
+                              (ext-ok "BEGIN")
+                              (bytes-append (parse-complete) (bind-complete)
+                                            (rowdesc (list (cons "a" 23)))
+                                            (datarow (list "1")) (complete "SELECT 1"))
+                              (ext-ok "UPDATE 1")
+                              (ext-ok "COMMIT")
+                              (ready #\I)))))
+(define c22 (pg-connect-transport t22 "u" "d" "p"))
+(define r22 (pg-execute-batch
+              c22
+              (list (list "SELECT $1::int4 AS a" (list 1))
+                    (list "UPDATE t SET x = $1" (list "a")))
+              '((transaction . #t))))
+(write (map (lambda (r) (list (pg-tag r) (pg-rows r))) r22)) (newline)
+(write (sent-types t22)) (newline)
+(write (pg-stats c22)) (newline)
+
+; 23. #31 batch error: server skips later messages, client rolls back and
+; clears plans before raising; the connection is reusable afterwards.
+(define t23 (scripted (list handshake
+                             (bytes-append
+                              (ext-ok "BEGIN")
+                              (errmsg "23505" "duplicate key value")
+                              (ready #\E))
+                             (bytes-append (complete "ROLLBACK") (ready #\I))
+                             (bytes-append (complete "DEALLOCATE ALL") (ready #\I))
+                             (bytes-append (rowdesc (list (cons "x" 23)))
+                                           (datarow (list "7")) (complete "SELECT 1") (ready #\I)))))
+(define c23 (pg-connect-transport t23 "u" "d" "p"))
+(write (try
+         (pg-execute-batch c23
+                           (list (list "INSERT INTO t VALUES ($1)" (list 1))
+                                 (list "INSERT INTO t VALUES ($1)" (list 2))
+                                 (list "INSERT INTO t VALUES ($1)" (list 3)))
+                           '((transaction . #t)))
+         (catch (e) e))) (newline)
+(write (pg-status c23)) (newline)
+(write (pg-rows (pg-query-one c23 "SELECT 7"))) (newline)
+(write (sent-types t23)) (newline)
+
+; 24. #31 batch tenant context packs BEGIN + set_config + statement + COMMIT
+; into the same one-Sync pipeline and does not return internal results.
+(define t24 (scripted (list handshake
+                             (bytes-append
+                              (ext-ok "BEGIN")
+                              (bytes-append (parse-complete) (bind-complete)
+                                            (rowdesc (list (cons "set_config" 25)))
+                                            (datarow (list "x")) (complete "SELECT 1"))
+                              (bytes-append (parse-complete) (bind-complete)
+                                            (rowdesc (list (cons "v" 23)))
+                                            (datarow (list "42")) (complete "SELECT 1"))
+                              (ext-ok "COMMIT")
+                              (ready #\I)))))
+(define c24 (pg-connect-transport t24 "u" "d" "p"))
+(define r24 (pg-execute-batch c24 (list (list "SELECT $1::int4 AS v" (list 42)))
+                              '((tenant . "t1") (admin . #f))))
+(write (map (lambda (r) (list (pg-tag r) (pg-rows r))) r24)) (newline)
+(write (sent-types t24)) (newline)
+(write (pg-stats c24)) (newline)
+
 (display "")

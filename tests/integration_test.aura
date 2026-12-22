@@ -255,6 +255,78 @@
 (check "dead idle connection reopened" (= (cdr (assq 'opens lm2)) (+ 1 (cdr (assq 'opens lm1)))))
 (pg-pool-close lp)
 
+;; #30: configurable pool size, startup prewarm, wait attribution metrics
+(define pp (pg-pool-open 2 connect '((max-size . 3) (min-connections . 2)
+                                     (prewarm . #t) (health-check #f))))
+(define pp-m0 (pg-pool-metrics pp))
+(check "pool prewarmed min connections" (>= (cdr (assq 'opens pp-m0)) 2))
+(check "pool prewarmed idle count" (>= (cdr (assq 'idle pp-m0)) 2))
+(check "pool configured max size" (= (cdr (assq 'size (pg-pool-stats pp))) 3))
+(define pp-jobs
+  (map (lambda (k)
+         (fiber:spawn
+           (lambda ()
+             (pg-with-connection pp
+               (lambda (cn) (car (car (pg-rows (pg-query-one cn "SELECT 1 FROM pg_sleep(0.03)")))))))))
+       (list 1 2 3 4)))
+(define pp-got (map fiber:join pp-jobs))
+(define pp-m1 (pg-pool-metrics pp))
+(check "pool concurrent jobs worked" (= (length pp-got) 4))
+(check "pool wait metrics exposed"
+       (and (>= (cdr (assq 'wait-count pp-m1)) 0)
+            (>= (cdr (assq 'wait-total-ms pp-m1)) 0)
+            (= (cdr (assq 'queue-length pp-m1)) 0)))
+(check "pool active drops to zero" (= (cdr (assq 'active pp-m1)) 0))
+(pg-pool-close pp)
+
+;; #31: multi-statement extended pipeline batch in one round trip
+(pg-query c "DROP TABLE IF EXISTS aura_pg_batch; CREATE TABLE aura_pg_batch (id int primary key, name text)")
+(define bm0 (cdr (assq 'roundtrips (pg-stats c))))
+(define b-res
+  (pg-execute-batch
+    c
+    (list (list "SELECT $1::int AS n" (list 41))
+          (list "INSERT INTO aura_pg_batch VALUES ($1, $2)" (list 1 "one"))
+          (list "SELECT name FROM aura_pg_batch WHERE id = $1" (list 1)))
+    '((transaction . #t))))
+(define bm1 (cdr (assq 'roundtrips (pg-stats c))))
+(check "batch returns one result per user statement" (= (length b-res) 3))
+(check "batch result decode order"
+       (and (equal? (pg-rows (car b-res)) (list (list 41)))
+            (string=? (pg-tag (cadr b-res)) "INSERT 0 1")
+            (equal? (pg-rows (caddr b-res)) (list (list "one")))))
+(check "batch transaction one round trip" (= (- bm1 bm0) 1))
+
+; pipeline error: later messages are skipped until Sync; client rolls back
+; and clears plans, connection stays usable, no partial rows remain.
+(define b-err
+  (try
+    (pg-execute-batch
+      c
+      (list (list "INSERT INTO aura_pg_batch VALUES ($1, $2)" (list 2 "two"))
+            (list "INSERT INTO aura_pg_batch VALUES ($1, $2)" (list 1 "dup"))
+            (list "INSERT INTO aura_pg_batch VALUES ($1, $2)" (list 3 "three")))
+      '((transaction . #t)))
+    (catch (e) e)))
+(check "batch error raised with sqlstate" (and (string? b-err) (string-contains? b-err "23505")))
+(check "batch error leaves idle connection" (string=? (pg-status c) "I"))
+(check "batch error rolled back all rows"
+       (= (car (car (pg-rows (pg-execute c "SELECT count(*)::int FROM aura_pg_batch" (list))))) 1))
+(check "batch connection reusable after error"
+       (= (car (car (pg-rows (pg-execute c "SELECT 9" (list))))) 9))
+
+; prepared-name reuse across batches and tenant context packed into one RTT
+(define bm2 (cdr (assq 'roundtrips (pg-stats c))))
+(define b-res2
+  (pg-execute-batch c (list (list "SELECT name FROM aura_pg_batch WHERE id = $1" (list 1)))
+                    '((tenant . "batchT") (admin . #f))))
+(define bm3 (cdr (assq 'roundtrips (pg-stats c))))
+(check "batch context result" (equal? (pg-rows (car b-res2)) (list (list "one"))))
+(check "batch context one round trip" (= (- bm3 bm2) 1))
+(check "context local after batch"
+       (string=? (car (car (pg-rows (pg-query-one c "SELECT current_setting('app.tenant_id', true)")))) ""))
+(pg-query c "DROP TABLE aura_pg_batch")
+
 ; pgvector. Official postgres images have no extension: skip unless
 ; AURA_PG_VECTOR=1, which the pgvector CI job sets so a missing extension fails.
 (define (vector-tests)

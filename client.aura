@@ -69,7 +69,7 @@
 (export pg-connect pg-connect-transport pg-tcp-transport pg-negotiate-tls
         pg-query pg-query-one pg-execute pg-rows pg-columns pg-fields pg-tag pg-row-alists
         pg-ping pg-prepare pg-deallocate pg-deallocate-all
-        pg-execute-prepared pg-execute-cached
+        pg-execute-prepared pg-execute-cached pg-execute-batch
         pg-copy-in pg-copy-in-start pg-copy-send pg-copy-end pg-copy-fail
         pg-copy-out pg-copy-out-stream
         pg-transaction pg-listen pg-unlisten pg-notify
@@ -600,22 +600,28 @@
 
 ; Collect results until ReadyForQuery. rows are gathered newest first.
 ; Decoders are built once per RowDescription; DataRows reuse them (#27).
-(define (collect conn)
+; Returns (results . err); err is either a local decode error string or the
+; server ErrorResponse alist. The caller decides whether to raise.
+(define (collect-raw conn)
   (conn 'roundtrip)
   (let loop ((fields (list)) (decs (list)) (rows (list)) (results (list)) (err #f))
     (let* ((m (conn 'next)) (t (mtype m)))
       (cond
-       ((eq? t 'ready)
-        (cond ((string? err) (error err))      ; a decode error on our side
-              (err (conn 'set-error err) (error (pg-error-message err)))
-              (else (reverse results))))
+       ((eq? t 'ready) (cons (reverse results) err))
        ((eq? t 'error) (loop (list) (list) (list) results (if (string? err) err m)))
        ((eq? t 'row-description)
         (let* ((fields (pg-field m 'fields))
                (oids (let loop ((fs fields) (acc (list)))
                        (if (null? fs) (reverse acc)
                            (loop (cdr fs) (cons (pg-field (car fs) 'type-oid) acc)))))
-               (decs (pg-text-decoders oids)))
+               ; Fast text decoders only when every column is text format;
+               ; binary/mixed result rows go through decode-row's per-field
+               ; binary-aware path (or native-rows above).
+               (all-text? (let loop ((fs fields))
+                            (or (null? fs)
+                                (and (= (pg-field (car fs) 'format) 0)
+                                     (loop (cdr fs))))))
+               (decs (if all-text? (pg-text-decoders oids) (list))))
           (cond
             ((native-fields? fields)
              (let ((batches (conn 'native-rows (pg-oids->bytes oids))))
@@ -646,6 +652,14 @@
        ((eq? t 'empty-query)
         (loop (list) (list) (list) (cons (make-result (list) (list) "") results) err))
        (else (loop fields decs rows results err))))))   ; parse/bind-complete, no-data, ...
+
+(define (collect conn)
+  (let* ((raw (collect-raw conn))
+         (results (car raw))
+         (err (cdr raw)))
+    (cond ((string? err) (error err))      ; a decode error on our side
+          (err (conn 'set-error err) (error (pg-error-message err)))
+          (else results))))
 
 (define (pg-query conn sql)
   (if (pg-native-full?)
@@ -777,6 +791,167 @@
                  (try (pg-deallocate conn name) (catch (e) #f))
                  (loop #t))
                 (else (raise failed))))))))
+
+; ── multi-statement extended-query batch / pipeline (aura-pg#31) ────
+;
+; (pg-execute-batch conn specs [opts]) runs every spec in one extended-query
+; pipeline and one Sync (one network round trip):
+;   specs: list of
+;     - SQL string (no params), or
+;     - (sql params [binary|#t]), or
+;     - hash with "sql", optional "params", optional "binary" (#t).
+;   opts: alist or hash:
+;     (transaction . #t)  prepend BEGIN / append COMMIT in the same pipeline;
+;                         any error rolls the transaction back before raising.
+;     (tenant . "...")    transaction + SET LOCAL app.tenant_id/app.admin in
+;     (admin . #t|#f|str) the same pipeline.
+;     (binary . #t)       request binary result format by default.
+; Internal BEGIN/setup/COMMIT results are not returned; the result list has
+; one result per user spec, in order. Server errors follow PostgreSQL's
+; pipeline rule (subsequent messages after an error are skipped until Sync);
+; the connection is drained to ReadyForQuery, rolled back if needed, and is
+; reusable on return. Fresh Parse names are cached only after full success.
+
+(define (batch-opt opts key default)
+  (let ((o (if (pair? opts) (car opts) #f)))
+    (cond
+      ((not o) default)
+      ((hash? o)
+       (let ((s (symbol->string key)))
+         (cond ((hash-has-key? o s) (hash-ref o s))
+               ((hash-has-key? o key) (hash-ref o key))
+               (else default))))
+      ((list? o)
+       (let ((hit (assoc key o)))
+         (if hit (cdr hit) default)))
+      (else default))))
+
+(define (batch-opt-present? opts key)
+  (let ((o (if (pair? opts) (car opts) #f)))
+    (cond
+      ((not o) #f)
+      ((hash? o) (or (hash-has-key? o (symbol->string key))
+                     (hash-has-key? o key)))
+      ((list? o) (and (assoc key o) #t))
+      (else #f))))
+
+(define (batch-spec-parts spec)
+  (cond
+    ((string? spec) (list spec (list) #f))
+    ((hash? spec)
+     (let ((bin (hash-ref spec "binary" #f)))
+       (list (hash-ref spec "sql")
+             (hash-ref spec "params" (list))
+             (or (eq? bin #t) (eq? bin 'binary) (and (number? bin) (= bin 1))))))
+    ((list? spec)
+     (when (null? spec) (error "pg: batch statement spec cannot be empty"))
+     (let ((sql (car spec))
+           (params (if (pair? (cdr spec)) (cadr spec) (list)))
+           (bin (and (pair? (cdr spec)) (pair? (cddr spec)) (caddr spec))))
+       (list sql params
+             (or (eq? bin #t) (eq? bin 'binary) (and (number? bin) (= bin 1))))))
+    (else (error "pg: unsupported batch statement spec" spec))))
+
+(define (batch-admin-string admin)
+  (cond ((eq? admin #t) "1")
+        ((eq? admin #f) "0")
+        ((string? admin) admin)
+        (else (string-append admin ""))))
+
+(define (batch-context-sql tenant admin)
+  (let* ((tenant-s (if (string? tenant) tenant (string-append tenant "")))
+         (admin-s (batch-admin-string admin)))
+    (string-append
+     "SELECT set_config('app.tenant_id', " (pg-quote-literal tenant-s)
+     ", true), set_config('app.admin', " (pg-quote-literal admin-s) ", true)")))
+
+(define (batch-take lst n)
+  (let loop ((xs lst) (i 0) (acc (list)))
+    (if (or (>= i n) (null? xs))
+        (reverse acc)
+        (loop (cdr xs) (+ i 1) (cons (car xs) acc)))))
+(define (batch-drop lst n)
+  (if (or (<= n 0) (null? lst)) lst (batch-drop (cdr lst) (- n 1))))
+
+(define (pg-execute-batch conn specs . opts)
+  (let* ((default-bin? (batch-opt opts 'binary #f))
+         (has-tenant? (batch-opt-present? opts 'tenant))
+         (has-admin? (batch-opt-present? opts 'admin))
+         (has-context? (or has-tenant? has-admin?))
+         (tx? (or (eq? (batch-opt opts 'transaction #f) #t) has-context?))
+         (tenant (if has-tenant? (batch-opt opts 'tenant "") ""))
+         (admin (if has-admin? (batch-opt opts 'admin #f) #f))
+         (begin-specs (if tx? (list (list "BEGIN" (list) #f)) (list)))
+         (setup-specs (if has-context?
+                          (list (list (batch-context-sql tenant admin) (list) #f))
+                          (list)))
+         (commit-specs (if tx? (list (list "COMMIT" (list) #f)) (list)))
+         (all-specs (append begin-specs setup-specs specs commit-specs))
+         (prefix-n (+ (if tx? 1 0) (if has-context? 1 0)))
+         (suffix-n (if tx? 1 0)))
+    (if (null? all-specs)
+        (list)
+        (let* ((used (map (lambda (spec) (batch-spec-parts spec)) all-specs))
+               (plan
+                (map (lambda (p)
+                       (let* ((sql (car p)) (params (cadr p))
+                              (bin? (or default-bin? (caddr p)))
+                              (hit (conn 'cache-get sql))
+                              (fresh? (not hit))
+                              (name (or hit (conn 'new-stmt-name)))
+                              (oids (if fresh? (parse-oids params) (list)))
+                              (res-bin (if bin? 1 0))
+                              (frame (bytes-append
+                                      (if fresh?
+                                          (pg-parse-message name sql oids)
+                                          (make-bytes 0 0))
+                                      (pg-bind-message "" name params res-bin)
+                                      (pg-describe-message 'portal "")
+                                      (pg-execute-message "" 0))))
+                         (list sql fresh? name frame)))
+                     used))
+               (fresh-list (let loop ((ps plan) (acc (list)))
+                             (if (null? ps) (reverse acc)
+                                 (if (cadr (car ps))
+                                     (loop (cdr ps) (cons (list (car (car ps)) (caddr (car ps))) acc))
+                                     (loop (cdr ps) acc)))))
+               (all-frames (let loop ((ps plan) (acc (list)))
+                             (if (null? ps) (reverse acc)
+                                 (loop (cdr ps) (cons (cadddr (car ps)) acc)))))
+               (wire (apply bytes-append (append all-frames (list (pg-sync-message))))))
+          (conn 'set-error #f)
+          (conn 'send wire)
+          (let* ((raw (collect-raw conn))
+                 (results (car raw))
+                 (err (cdr raw)))
+            (cond
+              ((not err)
+               ; Only publish fresh prepared names after the whole batch
+               ; succeeded; an error may have skipped their Parse messages.
+               (for-each (lambda (pair) (conn 'cache-put (car pair) (cadr pair))) fresh-list)
+               (let* ((body (batch-take (batch-drop results prefix-n)
+                                        (max 0 (- (length results) prefix-n suffix-n)))))
+                 body))
+              (else
+               ; Error path: roll back an open/aborted transaction, drop
+               ; any unrecorded fresh prepared statements, then raise. Later
+               ; pipeline statements were skipped by the server until Sync.
+               (let ((orig err))
+                 (if (and tx? (not (conn 'closed?)))
+                     (let ((st (pg-status conn)))
+                       (when (or (string=? st "T") (string=? st "E"))
+                         (try (pg-query conn "ROLLBACK") (catch (e) #f))))
+                     #f)
+                 (when (not (conn 'closed?))
+                   ; Drop any unrecorded/possibly-invalidated plans in one
+                   ; cleanup exchange so the connection is reusable and no
+                   ; aborted Parse names linger.
+                   (conn 'cache-clear)
+                   (try (pg-query conn "DEALLOCATE ALL") (catch (e) #f))
+                   (conn 'set-error orig))
+                 (if (string? orig)
+                     (error orig)
+                     (error (pg-error-message orig)))))))))))
 
 ; ── COPY (aura-pg#13) ───────────────────────────────────────────────
 

@@ -3,4 +3,21 @@ ok: timeout raises exhausted
 ok: timeout waited >= 30ms
 ok: woken waiter got conn
 ok: woken promptly (< 500ms)
+ok: prewarm opens min-connections
+ok: configured max size
+ok: prewarm metrics opens
+ok: prewarm metrics idle
+ok: prewarm metrics active
+ok: maintain keeps min-connections
+ok: wait-count recorded
+ok: wait-total non-zero
+ok: wait-max non-zero
+ok: queue drained
+ok: one lease active
+ok: active returns to zero
+ok: idle counts released conn
+ok: timeout still raises
+ok: timeout metric counted
+ok: timeout wait metric counted
+ok: waiters wake in FIFO order
 pool_test ok
