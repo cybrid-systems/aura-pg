@@ -45,13 +45,17 @@ Aura 的 PostgreSQL 客户端包：用纯 Aura 实现 PG wire v3，不依赖 lib
   '((max-size . 16)            ; 最大连接数，默认 size；AURA_PG_POOL_SIZE 可覆盖
     (min-connections . 4)      ; 最小常驻连接数，默认 0
     (prewarm . #t)             ; 启动时预热 min-connections（或指定整数）个连接
+    (prepared . (sql ...))     ; 热 SQL：连接建立时与 pg-pool-prepare! 时预先 Parse
     (wait-ms . 30000)          ; 借出等待，默认 30 s；AURA_PG_POOL_WAIT_MS
     (idle-ms . 60000)          ; 空闲超过 60 s 的连接借出前关闭重建
     (max-lifetime-ms . 1800000); 连接存活上限 30 min
     (health-check . 'lazy)     ; 默认：热复用不发查询，仅本地探测；空闲超过 health-check-ms 才 ping
     (health-check-ms . 5000))))  ; 懒 ping 的空闲阈值，也是 ping 超时
 (pg-pool-maintain pool)        ; 顺手关掉已空闲/过期/已断开的空闲连接
+(pg-pool-prepare! pool sqls)   ; 登记热 SQL，并给当前空闲连接各发一次 Parse*+Sync
 ```
+
+`prepared`/`pg-pool-prepare!` 让热 SQL 在每条连接建立（含 `prewarm`）或登记时预先 Parse，之后首次 `pg-execute-cached` 直接命中命名语句缓存，避免新连接/开环低并发下每个连接重复 Parse+Plan；后续新开连接也会按登记的列表自动预 Parse。`(pg-prepare-all conn sqls)` 可单独对一条连接批量执行同一操作。
 
 池没有后台 fiber：空闲超时和存活上限在下次借出或 `pg-pool-maintain` 时生效。归还时不是 idle（事务中或失败事务后）或已关闭的连接会直接关掉，槽位下次借出时重连。`pg-ping` 可单独用来做健康检查（空查询，可选超时毫秒）。
 

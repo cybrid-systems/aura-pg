@@ -1,4 +1,4 @@
-; aura-pg/pool — fixed-size connection pool (#5705, aura-pg#11, #26)
+; aura-pg/pool — fixed-size connection pool (#5705, aura-pg#11, #26, #32)
 ;
 ;   (pg-pool-open size connect [wait-ms | opts]) → pool
 ;        connect: thunk returning a connection
@@ -10,11 +10,13 @@
 ;                                  pg-pool-maintain (default 0)
 ;          (prewarm . #t|n)        open min-connections (or n) connections at
 ;                                  startup (default #f; env AURA_PG_POOL_PREWARM)
+;          (prepared . (sql...))   hot SQLs parsed when a connection opens and
+;                                  by pg-pool-prepare! (default none)
 ;          (wait-ms . n)           acquire wait (default 30000; env
 ;                                  AURA_PG_POOL_WAIT_MS)
 ;          (idle-ms . n)           close a connection idle this long
 ;                                  (default #f: never)
-;          (max-lifetime-ms . n)   close a connection this old
+;          (max-lifetime-ms . n)   close a connection older than this
 ;                                  (default #f: never)
 ;          (health-check . mode)   #f: never check; #t: ping before every
 ;                                  reuse (old behaviour, tests/fault recovery);
@@ -27,6 +29,10 @@
 ;                                      back to the pool afterwards
 ;   (pg-pool-acquire pool) → lease     (pg-lease-conn lease) → connection
 ;   (pg-pool-release pool lease)
+;   (pg-pool-prepare! pool sqls) → n   register hot SQLs and pre-Parse them on
+;                                      the currently idle connections (one
+;                                      Parse*+Sync round trip per connection);
+;                                      later connections are prepared on open
 ;   (pg-pool-maintain pool) → n         close idle/expired or already-dead
 ;                                      free connections now
 ;   (pg-pool-stats pool)  → ((size . n) (open . n))
@@ -39,17 +45,16 @@
 ;
 ; Fiber bodies can run at the same time on different threads, so the pool
 ; does not share mutable lists between them. A buffered channel holds the
-; free slot numbers: taking a number is the right to use that slot, and
-; each slot's connection cell is only touched by the fiber holding it.
-; At most size connections exist, opened lazily. On an exhausted pool
-; acquire polls the channel and parks with fiber:sleep between polls
-; (a scheduler worker keeps running other fibers) until wait-ms passes,
-; then raises "pg: pool exhausted". A connection that comes back closed,
-; or not idle (inside or after a failed transaction), is closed and its
-; slot reopens lazily. A leased connection that is dead or past its idle
-; or lifetime limit is closed and replaced before the next fiber gets it;
-; an expired idle connection is also swept by pg-pool-maintain (there is
-; no background fiber). A connection object itself is not for concurrent
+; free slot numbers: taking a number is the right to use that slot, and the
+; slot's state is only touched by the fiber holding it. At most size
+; connections exist, opened lazily. On an exhausted pool acquire waits on a
+; reply channel (parked cooperatively by the fiber scheduler) until wait-ms
+; passes, then raises "pg: pool exhausted". A connection that comes back
+; closed, or not idle (inside or after a failed transaction), is closed and
+; its slot reopens lazily. A leased connection that is dead or past its
+; idle or lifetime limit is closed and replaced before the next fiber gets
+; it; an expired idle connection is also swept by pg-pool-maintain (there
+; is no background fiber). A connection object itself is not for concurrent
 ; use: one fiber at a time, which is what a lease gives.
 ;
 ; #26: the default health check is lazy. A hot reused connection sends no
@@ -59,6 +64,11 @@
 ; connection turns out to be closed before any server response, the first
 ; business call retries once on a fresh connection so a dead idle
 ; connection is not exposed to the caller.
+;
+; #32: the hot path uses one mutable hash per pool/slot (O(1) fields, no
+; per-call alist lookups or cell closure calls), skips the waiter lock when
+; no fiber is blocked, and prepares registered hot SQLs per connection so
+; the first execution on a fresh connection does not pay Parse/Plan.
 
 (require "aura-pg/client" all:)
 
@@ -68,20 +78,21 @@
 
 (export pg-pool-open pg-pool-acquire pg-pool-release pg-with-connection
         pg-lease-conn pg-pool-stats pg-pool-close pg-pool-maintain
-        pg-pool-metrics)
+        pg-pool-metrics pg-pool-prepare!)
 
-(define (make-cell) (let ((v #f)) (lambda args (if (null? args) v (set! v (car args))))))
-
-(define (make-cells n)
-  (let loop ((i 0) (acc (list)))
-    (if (= i n) (list->vector (reverse acc)) (loop (+ i 1) (cons (make-cell) acc)))))
-
-(define (pool-ref pool k) (cdr (assq k pool)))
-(define (slot-cell pool slot) (vector-ref (pool-ref pool 'cells) slot))
-(define (slot-born pool slot) (vector-ref (pool-ref pool 'borns) slot))
-(define (slot-idle pool slot) (vector-ref (pool-ref pool 'idles) slot))
-(define (slot-reused pool slot) (vector-ref (pool-ref pool 'reuseds) slot))
-(define (slot-base pool slot) (vector-ref (pool-ref pool 'stats-base) slot))
+; metric counter indexes (order matches pg-pool-metrics)
+(define M-ROUNDTRIPS 0)
+(define M-PINGS 1)
+(define M-REUSES 2)
+(define M-OPENS 3)
+(define M-PROBES 4)
+(define M-WAIT-COUNT 5)
+(define M-WAIT-TOTAL 6)
+(define M-WAIT-MAX 7)
+(define M-WAITING 8)
+(define M-ACQUIRES 9)
+(define M-TIMEOUTS 10)
+(define M-ACTIVE 11)
 
 ; opts is either a bare wait-ms integer or one alist of (key . value).
 (define (pool-opt opts key default)
@@ -89,19 +100,14 @@
       default
       (let ((hit (assoc key (car opts)))) (if hit (cdr hit) default))))
 
-(define (make-metrics)
-  (list (cons 'roundtrips (atomic:counter 0))
-        (cons 'pings (atomic:counter 0))
-        (cons 'reuses (atomic:counter 0))
-        (cons 'opens (atomic:counter 0))
-        (cons 'probes (atomic:counter 0))
-        (cons 'wait-count (atomic:counter 0))
-        (cons 'wait-total-ms (atomic:counter 0))
-        (cons 'wait-max-ms (atomic:counter 0))
-        (cons 'waiting (atomic:counter 0))
-        (cons 'acquires (atomic:counter 0))
-        (cons 'timeouts (atomic:counter 0))
-        (cons 'active (atomic:counter 0))))
+(define (pool-opt-present? opts key)
+  (and (pair? opts) (list? (car opts)) (not (integer? (car opts)))
+       (and (assoc key (car opts)) #t)))
+
+(define (pool-opt-get opts key default)
+  (if (pool-opt-present? opts key)
+      (let ((hit (assoc key (car opts)))) (if hit (cdr hit) default))
+      default))
 
 (define (env-num-default name default)
   (let ((s (getenv name)))
@@ -118,21 +124,24 @@
           (else (let ((n (string->number s)))
                   (if (and (number? n) (>= n 0)) (as-int n) default))))))
 
-(define (pool-opt-present? opts key)
-  (and (pair? opts) (list? (car opts)) (not (integer? (car opts)))
-       (and (assoc key (car opts)) #t)))
+(define (make-metrics)
+  (vector (atomic:counter 0) (atomic:counter 0) (atomic:counter 0)
+          (atomic:counter 0) (atomic:counter 0) (atomic:counter 0)
+          (atomic:counter 0) (atomic:counter 0) (atomic:counter 0)
+          (atomic:counter 0) (atomic:counter 0) (atomic:counter 0)))
 
-(define (pool-opt-get opts key default)
-  (if (pool-opt-present? opts key)
-      (let ((hit (assoc key (car opts)))) (if hit (cdr hit) default))
-      default))
+(define (make-slot)
+  (hash 'conn #f 'born #f 'idle #f 'reused #f 'rt 0 'pings 0))
 
-(define (metric-cell pool key)
-  (let ((hit (assq key (pool-ref pool 'metrics)))) (if hit (cdr hit) #f)))
+(define (make-slots n)
+  (let loop ((i 0) (acc (list)))
+    (if (= i n)
+        (list->vector (reverse acc))
+        (loop (+ i 1) (cons (make-slot) acc)))))
 
-(define (metric-add! pool key n)
+(define (metric-add! pool idx n)
   (when (not (= n 0))
-    (let ((c (metric-cell pool key))) (when c (atomic:add! c n)))))
+    (atomic:add! (vector-ref (hash-ref pool 'metrics) idx) n)))
 
 (define (pg-pool-open size connect . opts)
   (if (or (not (integer? size)) (< size 1))
@@ -155,32 +164,28 @@
              (prewarm (if (pool-opt-present? opts 'prewarm)
                           (pool-opt-get opts 'prewarm #f)
                           (env-flag-default "AURA_PG_POOL_PREWARM" #f)))
+             (prepared (let ((v (pool-opt-get opts 'prepared #f)))
+                         (cond ((list? v) v)
+                               (v (pool-opt-get opts 'prepared-sqls (list)))
+                               (else (list)))))
              (free (channel:create max-size))
-             (cells (make-cells max-size))
-             (borns (make-cells max-size))
-             (idles (make-cells max-size))
-             (reuseds (make-cells max-size))
-             (stats-base (make-cells max-size))
+             (slots (make-slots max-size))
              (stats-lock (let ((ch (channel:create 1))) (channel:send ch 'pool) ch))
              (queue-lock (let ((ch (channel:create 1))) (channel:send ch 'queue) ch))
-             (waiters-cell (let ((c (make-cell))) (c (list)) c)))
+             (track-idle (if (or idle-ms (not (or (eq? health #f) (eq? health #t)))) #t #f))
+             (expiry (if (or idle-ms max-life) #t #f)))
         (when (or (not (integer? max-size)) (< max-size 1))
           (error "pg: pool max-size must be a positive integer" max-size))
         (when (or (not (integer? min-size)) (< min-size 0) (> min-size max-size))
           (error "pg: pool min-connections must be between 0 and max-size" min-size))
         (let loop ((i 0)) (when (< i max-size) (channel:send free i) (loop (+ i 1))))
-        (let ((pool (list (cons 'free free) (cons 'cells cells) (cons 'size max-size)
-                          (cons 'max-size max-size) (cons 'min-connections min-size)
-                          (cons 'closed (make-cell))
-                          (cons 'connect connect) (cons 'wait-ms wait-ms)
-                          (cons 'idle-ms idle-ms) (cons 'max-lifetime-ms max-life)
-                          (cons 'health-check health) (cons 'health-ms health-ms)
-                          (cons 'borns borns) (cons 'idles idles)
-                          (cons 'reuseds reuseds) (cons 'stats-base stats-base)
-                          (cons 'metrics (make-metrics))
-                          (cons 'stats-lock stats-lock)
-                          (cons 'queue-lock queue-lock)
-                          (cons 'waiters waiters-cell))))
+        (let ((pool (hash 'free free 'slots slots 'closed #f 'connect connect
+                          'wait-ms wait-ms 'idle-ms idle-ms 'max-life max-life
+                          'health health 'health-ms health-ms 'metrics (make-metrics)
+                          'stats-lock stats-lock 'queue-lock queue-lock
+                          'waiters (list) 'prepared prepared
+                          'min min-size 'size max-size
+                          'track-idle track-idle 'expiry expiry)))
           (let* ((warm-target (cond ((integer? prewarm) (max 0 prewarm))
                                     (prewarm (if (> min-size 0) min-size 1))
                                     (else 0)))
@@ -189,12 +194,13 @@
           pool))))
 
 (define (record-wait! pool t0)
-  (let ((dt (max 0 (- (monotonic-ms) t0))))
-    (metric-add! pool 'wait-count 1)
-    (metric-add! pool 'wait-total-ms dt)
+  (let ((dt (max 0 (- (monotonic-ms) t0)))
+        (ms (hash-ref pool 'metrics)))
+    (atomic:add! (vector-ref ms M-WAIT-COUNT) 1)
+    (atomic:add! (vector-ref ms M-WAIT-TOTAL) dt)
     (if (> dt 0)
-        (let ((lock (pool-ref pool 'stats-lock))
-              (cell (metric-cell pool 'wait-max-ms)))
+        (let ((lock (hash-ref pool 'stats-lock))
+              (cell (vector-ref ms M-WAIT-MAX)))
           (channel:recv lock)
           (let ((cur (atomic:counter-value cell)))
             (when (> dt cur) (atomic:add! cell (- dt cur))))
@@ -210,215 +216,231 @@
             (loop (cdr xs) acc #t)
             (loop (cdr xs) (cons (car xs) acc) found)))))
 
-; FIFO acquire: free tokens are for immediate use; when exhausted, waiters
-; are queued in a locked list and a release hands its slot directly to the
-; oldest waiter (no bypass by a newly arriving acquire).
 (define (take-slot pool)
-  (let* ((free (pool-ref pool 'free))
-         (limit (pool-ref pool 'wait-ms))
-         (s (channel:try-recv free)))
-    (cond ((integer? s) s)
-          ((<= limit 0) (error "pg: pool exhausted"))
-          (else
-           (let ((t0 (monotonic-ms))
-                 (waiting (metric-cell pool 'waiting))
-                 (lock (pool-ref pool 'queue-lock))
-                 (wc (pool-ref pool 'waiters))
-                 (deadline (+ (monotonic-ms) limit))
-                 (reply (channel:create 1)))
-             (atomic:add! waiting 1)
-             (channel:recv lock)
-             (let ((late (channel:try-recv free)))
-               (if (integer? late)
-                   (begin
-                     (channel:send lock 'queue)
-                     (atomic:add! waiting -1)
-                     (record-wait! pool t0)
-                     late)
-                   (begin
-                     (if (closed? pool)
-                         (begin
-                           (channel:send lock 'queue)
-                           (atomic:add! waiting -1)
-                           (record-wait! pool t0)
-                           (error "pg: pool is closed"))
-                         (begin
-                           (wc (append (wc) (list reply)))
-                           (channel:send lock 'queue)))
-                     (let ((got
-                             (if (closed? pool)
-                                 'closed
-                                 (let ((rem (- deadline (monotonic-ms))))
-                                   (if (<= rem 0)
-                                       'timeout
-                                       (channel:recv reply (if (> rem 86400000) 86400000 rem)))))))
-                       (cond ((integer? got)
-                              (atomic:add! waiting -1)
-                              (record-wait! pool t0)
-                              got)
-                             (else
-                              (channel:recv lock)
-                              (let* ((rr (remove-waiter (wc) reply))
-                                     (had? (car rr)))
-                                (wc (cdr rr))
-                                (channel:send lock 'queue)
-                                (atomic:add! waiting -1)
-                                (record-wait! pool t0)
-                                (if had?
-                                    (begin
-                                      (metric-add! pool 'timeouts 1)
-                                      (error "pg: pool exhausted"))
-                                    ; A release already handed us a slot while
-                                    ; the timeout raced with it: use it.
-                                    (let ((raced (channel:try-recv reply)))
-                                      (if (integer? raced)
-                                          raced
-                                          (begin
-                                            (metric-add! pool 'timeouts 1)
-                                            (error "pg: pool exhausted")))))))))))))))))
+  (let ((s (channel:try-recv (hash-ref pool 'free))))
+    (if (integer? s) s (take-slot-slow pool))))
 
-; a lease is (slot . connection)
-(define (closed? pool) ((pool-ref pool 'closed)))
+; FIFO acquire when the free channel is empty: waiters are queued in a
+; locked list and a release hands its slot directly to the oldest waiter.
+(define (take-slot-slow pool)
+  (let ((limit (hash-ref pool 'wait-ms)))
+    (if (<= limit 0)
+        (error "pg: pool exhausted")
+        (let* ((free (hash-ref pool 'free))
+               (ms (hash-ref pool 'metrics))
+               (t0 (monotonic-ms))
+               (lock (hash-ref pool 'queue-lock))
+               (deadline (+ t0 limit))
+               (reply (channel:create 1)))
+          (atomic:add! (vector-ref ms M-WAITING) 1)
+          (channel:recv lock)
+          (let ((late (channel:try-recv free)))
+            (if (integer? late)
+                (begin
+                  (channel:send lock 'queue)
+                  (atomic:add! (vector-ref ms M-WAITING) -1)
+                  (record-wait! pool t0)
+                  late)
+                (begin
+                  (if (hash-ref pool 'closed)
+                      (begin
+                        (channel:send lock 'queue)
+                        (atomic:add! (vector-ref ms M-WAITING) -1)
+                        (record-wait! pool t0)
+                        (error "pg: pool is closed"))
+                      (begin
+                        (hash-set! pool 'waiters
+                                   (append (hash-ref pool 'waiters) (list reply)))
+                        (channel:send lock 'queue)))
+                  (let ((got
+                          (if (hash-ref pool 'closed)
+                              'closed
+                              (let ((rem (- deadline (monotonic-ms))))
+                                (if (<= rem 0)
+                                    'timeout
+                                    (channel:recv reply (if (> rem 86400000) 86400000 rem)))))))
+                    (if (integer? got)
+                        (begin
+                          (atomic:add! (vector-ref ms M-WAITING) -1)
+                          (record-wait! pool t0)
+                          got)
+                        (begin
+                          (channel:recv lock)
+                          (let* ((rr (remove-waiter (hash-ref pool 'waiters) reply))
+                                 (had? (car rr)))
+                            (hash-set! pool 'waiters (cdr rr))
+                            (channel:send lock 'queue)
+                            (atomic:add! (vector-ref ms M-WAITING) -1)
+                            (record-wait! pool t0)
+                            (cond
+                              ((hash-ref pool 'closed)
+                               (error "pg: pool is closed"))
+                              (had?
+                               (metric-add! pool M-TIMEOUTS 1)
+                               (error "pg: pool exhausted"))
+                              (else
+                               ; A release already handed us a slot while
+                               ; the timeout raced with it: use it.
+                               (let ((raced (channel:try-recv reply)))
+                                 (if (integer? raced)
+                                     raced
+                                     (begin
+                                       (metric-add! pool M-TIMEOUTS 1)
+                                       (error "pg: pool exhausted")))))))))))))))))
 
-(define (usable? c)
-  (and c (not (pg-closed? c)) (string=? (pg-status c) "I")))
+(define (usable-conn? c) (and c (c 'usable)))
 
-(define (slot-expired? pool slot)
+(define (slot-expired? pool sv)
   (let ((now (monotonic-ms))
-        (born ((slot-born pool slot)))
-        (idle ((slot-idle pool slot)))
-        (idle-ms (pool-ref pool 'idle-ms))
-        (max-life (pool-ref pool 'max-lifetime-ms)))
+        (born (hash-ref sv 'born))
+        (idle (hash-ref sv 'idle))
+        (idle-ms (hash-ref pool 'idle-ms))
+        (max-life (hash-ref pool 'max-life)))
     (or (and idle-ms idle (>= (- now idle) idle-ms))
         (and max-life born (>= (- now born) max-life)))))
 
-(define (stat-value st key)
-  (let ((hit (and st (assq key st)))) (if hit (cdr hit) 0)))
-
-; Move the connection's counter deltas into the pool's atomic counters.
+; Move the connection's roundtrip counter deltas into the pool's atomics.
 ; Called by the fiber holding the slot, so the per-slot base is not shared.
-(define (flush-stats! pool slot c)
+(define (flush-stats! pool sv c)
   (when c
-    (let* ((base-cell (slot-base pool slot))
-           (base (base-cell))
-           (cur (try (c 'stats) (catch (e) base))))
-      (metric-add! pool 'roundtrips (- (stat-value cur 'roundtrips)
-                                       (stat-value base 'roundtrips)))
-      (metric-add! pool 'pings (- (stat-value cur 'pings)
-                                  (stat-value base 'pings)))
-      (base-cell cur))))
+    (let ((rp (try (c 'rp) (catch (e) (cons 0 0))))
+          (old-rt (hash-ref sv 'rt))
+          (old-p (hash-ref sv 'pings))
+          (ms (hash-ref pool 'metrics)))
+      (let ((rt (car rp)) (p (cdr rp)))
+        (when (and (number? rt) (> rt old-rt))
+          (atomic:add! (vector-ref ms M-ROUNDTRIPS) (- rt old-rt))
+          (hash-set! sv 'rt rt))
+        (when (and (number? p) (> p old-p))
+          (atomic:add! (vector-ref ms M-PINGS) (- p old-p))
+          (hash-set! sv 'pings p))))))
 
 (define (ping-ok? pool c)
-  (try (begin (pg-ping c (pool-ref pool 'health-ms)) #t)
+  (try (begin (pg-ping c (hash-ref pool 'health-ms)) #t)
        (catch (e) #f)))
 
-; Non-blocking local socket probe: no query, no round trip.
-(define (probe-ok? pool c)
-  (metric-add! pool 'probes 1)
-  (eq? (try (c 'probe) (catch (e) 'closed)) 'alive))
+; Health gate for reusing a usable connection.
+(define (reuse-ok? pool sv c)
+  (let ((mode (hash-ref pool 'health)))
+    (cond
+      ((eq? mode #f) #t)
+      ((eq? mode #t) (ping-ok? pool c))
+      (else
+       (let ((idle (hash-ref sv 'idle)))
+         (if (and idle (>= (- (monotonic-ms) idle) (hash-ref pool 'health-ms)))
+             (ping-ok? pool c)
+             ; #26: zero-RTT local socket probe (counted)
+             (begin
+               (let ((ms (hash-ref pool 'metrics)))
+                 (atomic:add! (vector-ref ms M-PROBES) 1))
+               (if (try (c 'probe) (catch (e) #f)) #t #f))))))))
+
+(define (prepare-conn! pool c)
+  (let ((sqls (hash-ref pool 'prepared)))
+    (if (and c (pair? sqls))
+        (try (begin (pg-prepare-all c sqls) #t) (catch (e) #f))
+        #f)))
 
 ; the slot was taken off the free channel; on failure put it back
-(define (open-slot! pool slot cell)
+(define (open-slot! pool slot sv)
   (let* ((failed #f)
-         (fresh (try ((pool-ref pool 'connect)) (catch (e) (set! failed (keep-error e)) #f))))
+         (fresh (try ((hash-ref pool 'connect)) (catch (e) (set! failed (keep-error e)) #f))))
     (if failed
-        (begin (cell #f)
-               ((slot-base pool slot) #f)
-               ((slot-reused pool slot) #f)
-               (channel:send (pool-ref pool 'free) slot)
-               (raise failed))
-        (begin (cell fresh)
-               ((slot-born pool slot) (monotonic-ms))
-               ((slot-idle pool slot) #f)
-               ((slot-reused pool slot) #f)
-               ((slot-base pool slot) (try (fresh 'stats) (catch (e) #f)))
-               (metric-add! pool 'opens 1)
-               (cons slot fresh)))))
+        (begin
+          (hash-set! sv 'conn #f)
+          (hash-set! sv 'born #f)
+          (hash-set! sv 'idle #f)
+          (hash-set! sv 'reused #f)
+          (hash-set! sv 'rt 0)
+          (hash-set! sv 'pings 0)
+          (channel:send (hash-ref pool 'free) slot)
+          (raise failed))
+        (begin
+          (hash-set! sv 'conn fresh)
+          (hash-set! sv 'born (monotonic-ms))
+          (hash-set! sv 'idle #f)
+          (hash-set! sv 'reused #f)
+          (hash-set! sv 'rt 0)
+          (hash-set! sv 'pings 0)
+          (metric-add! pool M-OPENS 1)
+          (prepare-conn! pool fresh)
+          (cons slot fresh)))))
 
-(define (drop-slot! pool slot cell)
-  (let ((c (cell)))
+(define (drop-slot! pool slot sv)
+  (let ((c (hash-ref sv 'conn)))
     (when c
-      (flush-stats! pool slot c)
+      (flush-stats! pool sv c)
       (try (pg-close c) (catch (e) #f)))
-    (cell #f)
-    ((slot-idle pool slot) #f)
-    ((slot-base pool slot) #f)
-    ((slot-reused pool slot) #f)))
-
-(define (reuse-lease! pool slot c)
-  ((slot-idle pool slot) #f)
-  ((slot-reused pool slot) #t)
-  (metric-add! pool 'reuses 1)
-  (cons slot c))
+    (hash-set! sv 'conn #f)
+    (hash-set! sv 'idle #f)
+    (hash-set! sv 'born #f)
+    (hash-set! sv 'reused #f)
+    (hash-set! sv 'rt 0)
+    (hash-set! sv 'pings 0)))
 
 (define (pg-pool-acquire pool)
-  (when (closed? pool) (error "pg: pool is closed"))
-  (let* ((slot (take-slot pool)) (cell (slot-cell pool slot)))
-    (cond ((closed? pool)
-           (channel:send (pool-ref pool 'free) slot)
-           (error "pg: pool is closed"))
-          (else
-           (let ((c (cell)))
-             (let ((lease
-                     (cond
-                      ((or (not (usable? c)) (slot-expired? pool slot))
-                       (drop-slot! pool slot cell)
-                       (open-slot! pool slot cell))
-                      (else
-                       (let ((mode (pool-ref pool 'health-check))
-                             (health-ms (pool-ref pool 'health-ms))
-                             (idle ((slot-idle pool slot))))
-                         (cond
-                          ((eq? mode #f)
-                           (reuse-lease! pool slot c))
-                          ((eq? mode #t)
-                           ; explicit eager check: ping before every reuse
-                           (if (ping-ok? pool c)
-                               (reuse-lease! pool slot c)
-                               (begin (drop-slot! pool slot cell)
-                                      (open-slot! pool slot cell))))
-                          (else
-                           ; default lazy: ping only when idle >= health-check-ms;
-                           ; hot reuse gets a local zero-RTT probe for EOF/close
-                           (if (and idle (>= (- (monotonic-ms) idle) health-ms))
-                               (if (ping-ok? pool c)
-                                   (reuse-lease! pool slot c)
-                                   (begin (drop-slot! pool slot cell)
-                                          (open-slot! pool slot cell)))
-                               (if (probe-ok? pool c)
-                                   (reuse-lease! pool slot c)
-                                   (begin (drop-slot! pool slot cell)
-                                          (open-slot! pool slot cell)))))))))))
-               (metric-add! pool 'acquires 1)
-               (metric-add! pool 'active 1)
-               lease))))))
+  (let ((slot (take-slot pool)))
+    (if (hash-ref pool 'closed)
+        (begin (channel:send (hash-ref pool 'free) slot)
+               (error "pg: pool is closed"))
+        (let* ((sv (vector-ref (hash-ref pool 'slots) slot))
+               (c (hash-ref sv 'conn))
+               (ms (hash-ref pool 'metrics)))
+          (if (and c
+                   (c 'usable)
+                   (if (hash-ref pool 'expiry) (not (slot-expired? pool sv)) #t)
+                   (reuse-ok? pool sv c))
+              (begin
+                (c 'mark-idle)
+                (hash-set! sv 'reused #t)
+                (atomic:add! (vector-ref ms M-REUSES) 1)
+                (atomic:add! (vector-ref ms M-ACQUIRES) 1)
+                (atomic:add! (vector-ref ms M-ACTIVE) 1)
+                (cons slot c))
+              (begin
+                (when c (drop-slot! pool slot sv))
+                (let ((lease (open-slot! pool slot sv)))
+                  (atomic:add! (vector-ref ms M-ACQUIRES) 1)
+                  (atomic:add! (vector-ref ms M-ACTIVE) 1)
+                  lease)))))))
 
 (define (pg-lease-conn lease) (cdr lease))
 
-(define (return-slot! pool slot)
-  (let ((free (pool-ref pool 'free))
-        (lock (pool-ref pool 'queue-lock))
-        (wc (pool-ref pool 'waiters)))
+(define (return-slot-slow! pool slot)
+  (let ((lock (hash-ref pool 'queue-lock)))
     (channel:recv lock)
-    (let ((ws (wc)))
-      (if (or (closed? pool) (null? ws))
+    (let ((ws (hash-ref pool 'waiters)))
+      (if (or (hash-ref pool 'closed) (null? ws))
           (begin
-            (if (not (closed? pool)) (channel:send free slot) #f)
+            (if (not (hash-ref pool 'closed))
+                (channel:send (hash-ref pool 'free) slot)
+                #f)
             (channel:send lock 'queue))
-          (let ((reply (car ws)))
-            (wc (cdr ws))
-            (channel:send reply slot)
+          (begin
+            (hash-set! pool 'waiters (cdr ws))
+            (channel:send (car ws) slot)
             (channel:send lock 'queue))))))
 
+(define (return-slot! pool slot)
+  (if (hash-ref pool 'closed)
+      #t
+      (if (= 0 (atomic:counter-value
+                 (vector-ref (hash-ref pool 'metrics) M-WAITING)))
+          (channel:send (hash-ref pool 'free) slot)
+          (return-slot-slow! pool slot))))
+
 (define (pg-pool-release pool lease)
-  (let* ((slot (car lease)) (c (cdr lease)) (cell (slot-cell pool slot)))
-    (cond ((or (closed? pool) (not (usable? c)))
-           (drop-slot! pool slot cell))
-          (else
-           (flush-stats! pool slot c)
-           (try (c 'mark-idle) (catch (e) #f))
-           ((slot-idle pool slot) (monotonic-ms))))
-    (metric-add! pool 'active -1)
+  (let* ((slot (car lease))
+         (c (cdr lease))
+         (sv (vector-ref (hash-ref pool 'slots) slot))
+         (ms (hash-ref pool 'metrics)))
+    (if (or (hash-ref pool 'closed) (not (c 'usable)))
+        (drop-slot! pool slot sv)
+        (begin
+          (flush-stats! pool sv c)
+          (when (hash-ref pool 'track-idle)
+            (hash-set! sv 'idle (monotonic-ms)))))
+    (atomic:add! (vector-ref ms M-ACTIVE) -1)
     (return-slot! pool slot)))
 
 (define (list-take xs n)
@@ -432,23 +454,25 @@
 ; Startup prewarm: open n slots and put the warmed slots at the FRONT of the
 ; free channel so the first requests reuse them instead of opening cold slots.
 (define (pg-pool-warm-startup! pool n)
-  (let ((free (pool-ref pool 'free)))
-    (let drain ((slots (list)))
+  (let ((free (hash-ref pool 'free))
+        (slots-vec (hash-ref pool 'slots)))
+    (let drain ((acc (list)))
       (let ((s (channel:try-recv free)))
         (if (not (integer? s))
-            (let* ((warm (list-take slots n))
-                   (cold (list-drop slots n)))
+            (let* ((ordered (reverse acc))
+                   (warm (list-take ordered n))
+                   (cold (list-drop ordered n)))
               (for-each
                 (lambda (s)
-                  (let* ((cell (slot-cell pool s))
-                         (lease (open-slot! pool s cell))
-                         (c (cdr lease)))
-                    ((slot-idle pool s) (monotonic-ms))
-                    (try (c 'mark-idle) (catch (e) #f))))
+                  (let ((sv (vector-ref slots-vec s)))
+                    (let ((c (cdr (open-slot! pool s sv))))
+                      (hash-set! sv 'idle (monotonic-ms))
+                      (try (c 'mark-idle) (catch (e) #f)))))
                 warm)
               (for-each (lambda (s) (channel:send free s)) warm)
-              (for-each (lambda (s) (channel:send free s)) cold))
-            (drain (cons s slots)))))))
+              (for-each (lambda (s) (channel:send free s)) cold)
+              (length warm))
+            (drain (cons s acc)))))))
 
 ; Warm a running pool up to its min-connections after maintenance.
 (define (pg-pool-warm! pool n)
@@ -466,7 +490,6 @@
     (let* ((lease (pg-pool-acquire pool))
            (slot (car lease))
            (c (cdr lease))
-           (reused ((slot-reused pool slot)))
            (failed #f)
            (value #f))
       (set! value (try (proc c) (catch (e) (set! failed (keep-error e)) #f)))
@@ -474,7 +497,9 @@
        ((not failed)
         (pg-pool-release pool lease)
         value)
-       ((and (= attempt 0) reused (pg-closed? c)
+       ((and (= attempt 0)
+             (hash-ref (vector-ref (hash-ref pool 'slots) slot) 'reused)
+             (pg-closed? c)
              (= (try (c 'lease-ready) (catch (e) 1)) 0))
         (pg-pool-release pool lease)
         (loop 1))
@@ -482,86 +507,109 @@
         (pg-pool-release pool lease)
         (raise failed))))))
 
+; Register hot SQLs and Parse them on every currently idle connection in one
+; Parse*+Sync round trip per connection. New connections opened later are
+; prepared automatically from the stored list. Returns the number of idle
+; connections prepared by this call.
+(define (pg-pool-prepare! pool sqls)
+  (if (hash-ref pool 'closed)
+      0
+      (begin
+        (hash-set! pool 'prepared sqls)
+        (let ((free (hash-ref pool 'free))
+              (slots-vec (hash-ref pool 'slots)))
+          (let loop ((held (list)) (n 0))
+            (let ((s (channel:try-recv free)))
+              (if (integer? s)
+                  (let* ((sv (vector-ref slots-vec s))
+                         (c (hash-ref sv 'conn))
+                         (ok (and c (c 'usable)
+                                  (try (begin (pg-prepare-all c sqls) #t)
+                                       (catch (e) #f)))))
+                    (loop (cons s held) (if ok (+ n 1) n)))
+                  (begin
+                    (for-each (lambda (s) (channel:send free s)) (reverse held))
+                    n))))))))
+
+(define (open-count pool)
+  (let ((slots (hash-ref pool 'slots)))
+    (let loop ((i 0) (n 0))
+      (if (= i (vector-length slots)) n
+          (loop (+ i 1)
+                (let ((c (hash-ref (vector-ref slots i) 'conn)))
+                  (if (and c (not (pg-closed? c))) (+ n 1) n)))))))
+
 ; Close dead, idle or expired free connections now. Keeps at least
 ; min-connections resident (dead connections are replaced after the sweep).
 ; Returns how many connections were closed.
 (define (pg-pool-maintain pool)
-  (let* ((free (pool-ref pool 'free))
-         (min-keep (pool-ref pool 'min-connections))
-        (open-before (let loop ((i 0) (n 0)) ; conservative count before drain
-                        (if (>= i (vector-length (pool-ref pool 'cells))) n
-                            (loop (+ i 1)
-                                  (let* ((cell (slot-cell pool i))
-                                         (c (and cell (cell))))
-                                    (if (and c (not (pg-closed? c))) (+ n 1) n))))))
-         (close-budget (max 0 (- open-before min-keep))))
-    (let drain ((slots (list)))
+  (let* ((free (hash-ref pool 'free))
+         (slots (hash-ref pool 'slots))
+         (min-keep (hash-ref pool 'min))
+         (close-budget (max 0 (- (open-count pool) min-keep))))
+    (let drain ((acc (list)))
       (let ((slot (channel:try-recv free)))
         (if (not (integer? slot))
-            (let* ((res (let sweep ((ss slots) (n 0) (budget close-budget))
+            (let* ((res (let sweep ((ss (reverse acc)) (n 0) (budget close-budget))
                           (if (null? ss)
                               (cons n budget)
-                              (let* ((s (car ss)) (cell (slot-cell pool s)))
-                                (if (not (usable? (cell)))
-                                    (begin (drop-slot! pool s cell)
-                                           (channel:send free s)
-                                           (sweep (cdr ss) (+ n 1) budget))
-                                    (if (and (> budget 0) (slot-expired? pool s))
-                                        (begin (drop-slot! pool s cell)
-                                               (channel:send free s)
-                                               (sweep (cdr ss) (+ n 1) (- budget 1)))
-                                        (begin (channel:send free s)
-                                               (sweep (cdr ss) n budget))))))))
-                   (closed-n (car res)))
-              (let* ((open-after (let loop ((i 0) (n 0))
-                                   (if (>= i (vector-length (pool-ref pool 'cells))) n
-                                       (loop (+ i 1)
-                                             (let* ((cell (slot-cell pool i))
-                                                    (c (and cell (cell))))
-                                               (if (and c (not (pg-closed? c))) (+ n 1) n))))))
-                     (need (max 0 (- min-keep open-after))))
-                (when (> need 0) (pg-pool-warm! pool need)))
+                              (let* ((s (car ss))
+                                     (sv (vector-ref slots s))
+                                     (c (hash-ref sv 'conn)))
+                                (cond
+                                  ((not (usable-conn? c))
+                                   (drop-slot! pool s sv)
+                                   (channel:send free s)
+                                   (sweep (cdr ss) (+ n 1) budget))
+                                  ((and (> budget 0) (hash-ref pool 'expiry)
+                                        (slot-expired? pool sv))
+                                   (drop-slot! pool s sv)
+                                   (channel:send free s)
+                                   (sweep (cdr ss) (+ n 1) (- budget 1)))
+                                  (else
+                                   (channel:send free s)
+                                   (sweep (cdr ss) n budget)))))))
+                   (closed-n (car res))
+                   (need (max 0 (- min-keep (open-count pool)))))
+              (when (> need 0) (pg-pool-warm! pool need))
               closed-n)
-            (drain (cons slot slots)))))))
+            (drain (cons slot acc)))))))
 
 (define (pg-pool-stats pool)
-  (let ((cells (pool-ref pool 'cells)))
-    (list (cons 'size (pool-ref pool 'size))
-          (cons 'open (let loop ((i 0) (n 0))
-                        (if (= i (vector-length cells)) n
-                            (loop (+ i 1) (let ((c ((vector-ref cells i))))
-                                            (if (and c (not (pg-closed? c))) (+ n 1) n)))))))))
+  (list (cons 'size (hash-ref pool 'size))
+        (cons 'open (open-count pool))))
 
 (define (pg-pool-metrics pool)
-  (let ((open (cdr (assq 'open (pg-pool-stats pool))))
-        (active (atomic:counter-value (metric-cell pool 'active))))
-    (list (cons 'roundtrips (atomic:counter-value (metric-cell pool 'roundtrips)))
-          (cons 'pings (atomic:counter-value (metric-cell pool 'pings)))
-          (cons 'reuses (atomic:counter-value (metric-cell pool 'reuses)))
-          (cons 'opens (atomic:counter-value (metric-cell pool 'opens)))
-          (cons 'probes (atomic:counter-value (metric-cell pool 'probes)))
-          (cons 'wait-count (atomic:counter-value (metric-cell pool 'wait-count)))
-          (cons 'wait-total-ms (atomic:counter-value (metric-cell pool 'wait-total-ms)))
-          (cons 'wait-max-ms (atomic:counter-value (metric-cell pool 'wait-max-ms)))
-          (cons 'queue-length (atomic:counter-value (metric-cell pool 'waiting)))
-          (cons 'acquires (atomic:counter-value (metric-cell pool 'acquires)))
-          (cons 'timeouts (atomic:counter-value (metric-cell pool 'timeouts)))
+  (let* ((ms (hash-ref pool 'metrics))
+         (open (open-count pool))
+         (active (atomic:counter-value (vector-ref ms M-ACTIVE))))
+    (list (cons 'roundtrips (atomic:counter-value (vector-ref ms M-ROUNDTRIPS)))
+          (cons 'pings (atomic:counter-value (vector-ref ms M-PINGS)))
+          (cons 'reuses (atomic:counter-value (vector-ref ms M-REUSES)))
+          (cons 'opens (atomic:counter-value (vector-ref ms M-OPENS)))
+          (cons 'probes (atomic:counter-value (vector-ref ms M-PROBES)))
+          (cons 'wait-count (atomic:counter-value (vector-ref ms M-WAIT-COUNT)))
+          (cons 'wait-total-ms (atomic:counter-value (vector-ref ms M-WAIT-TOTAL)))
+          (cons 'wait-max-ms (atomic:counter-value (vector-ref ms M-WAIT-MAX)))
+          (cons 'queue-length (atomic:counter-value (vector-ref ms M-WAITING)))
+          (cons 'acquires (atomic:counter-value (vector-ref ms M-ACQUIRES)))
+          (cons 'timeouts (atomic:counter-value (vector-ref ms M-TIMEOUTS)))
           (cons 'active active)
           (cons 'idle (max 0 (- open active))))))
 
 ; closes the idle connections now; leased ones close when they come back
 (define (pg-pool-close pool)
-  ((pool-ref pool 'closed) #t)
-  (let ((free (pool-ref pool 'free))
-        (lock (pool-ref pool 'queue-lock))
-        (wc (pool-ref pool 'waiters)))
+  (hash-set! pool 'closed #t)
+  (let ((free (hash-ref pool 'free))
+        (lock (hash-ref pool 'queue-lock))
+        (slots (hash-ref pool 'slots)))
     (channel:recv lock)
-    (let ((ws (wc)))
-      (wc (list))
+    (let ((ws (hash-ref pool 'waiters)))
+      (hash-set! pool 'waiters (list))
       (for-each (lambda (reply) (channel:send reply 'closed)) ws))
     (channel:send lock 'queue)
     (let loop ()
       (let ((s (channel:try-recv free)))
         (when (integer? s)
-          (drop-slot! pool s (slot-cell pool s))
+          (drop-slot! pool s (vector-ref slots s))
           (loop))))))

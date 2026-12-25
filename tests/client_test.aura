@@ -360,4 +360,17 @@
 (write (sent-types t24)) (newline)
 (write (pg-stats c24)) (newline)
 
+; 25. #32 prepare-all: one Parse*+Sync write prepares every uncached SQL and
+; the cached execute then sends no Parse; already-cached SQLs are skipped.
+(define t25 (scripted (list handshake
+                             (bytes-append (msg #\1 (list)) (msg #\1 (list)) (ready #\I))
+                             (bytes-append (msg #\2 (list)) (rowdesc (list (cons "n" 23)))
+                                           (datarow (list "3")) (complete "SELECT 1") (ready #\I)))))
+(define c25 (pg-connect-transport t25 "u" "d" "p"))
+(write (pg-prepare-all c25 (list "SELECT 1" "SELECT 2"))) (newline)
+(write (pg-rows (pg-execute-cached c25 "SELECT 2" (list)))) (newline)
+(write (pg-prepare-all c25 (list "SELECT 1"))) (newline)
+(write (map (lambda (b) (bytes-ref b 0)) ((cdr (assq 'sent t25))))) (newline)
+(write (pg-stats c25)) (newline)
+
 (display "")

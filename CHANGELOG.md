@@ -2,6 +2,14 @@
 
 ## 未发布
 
+热路径与连接池（aura-pg#32）：
+
+- 连接池热路径重写：pool/slot 状态改为可变 hash（去掉逐次 alist assq 与 cell 闭包调用），metric 计数器按索引直取，`pg-with-connection` 的无争用释放不再经过 waiter 锁（`waiting=0` 时直接归还 free channel），无 expiration 配置时跳过时钟/过期检查。
+- 连接层新增 `usable` / `rp` 复合操作并把 hot op 的 dispatch 提到最前；命名语句缓存从线性 alist 改为 hash（O(1)）；`probe` 返回 boolean 并合并 native buffer 同步；`apply-native-reply!` 在无参数更新/通知时跳过循环。
+- 新增池级热 SQL 预编译：`pg-pool-open` 的 `(prepared . (sql ...))` 选项、`pg-pool-prepare!`（一次 `Parse*+Sync` 准备当前空闲连接，后续新开连接在 open 时自动准备）以及 `pg-prepare-all`。开环低并发下每条连接首次执行不再重复 Parse/Plan。
+- 测试：pool/client 单测更新为新连接操作并新增 `pg-prepare-all` 线序断言；integration 新增预热/新建连接的 prepared 断言；`./run-tests.sh`（PG18 全量含 integration/features/native_full/client native，PG19 单测）全绿。
+- 微基准（本机 PG19 本地 TCP，native 全路径，500–2000 次均值）：conn cached start 0.41→0.27ms、plain 0.28→0.16ms、poll 0.26→0.16ms、query-one 0.15→0.09ms；pool acquire+release 空操作 0.35→0.11ms；pool cached start 0.82→0.43ms、plain 0.62→0.33ms、poll 0.63→0.29ms、query-one 0.52→0.22ms；12 条新连接首次 start 执行 5→4ms（开环冷 Parse 消除）。
+
 连接池容量/预热/归因与 extended pipeline（aura-pg#30、#31）：
 
 - `pg-pool-open` 新增 `max-size`、`min-connections`、`prewarm` 配置（以及 `AURA_PG_POOL_SIZE`/`AURA_PG_POOL_MIN`/`AURA_PG_POOL_PREWARM`/`AURA_PG_POOL_WAIT_MS` 环境变量），默认行为保持兼容；启动预热会把热连接放到空闲队列前端，`pg-pool-maintain` 保持至少 `min-connections` 个常驻连接。池等待改为受锁保护的 FIFO waiter 队列，释放槽位直接交给最早等待者。

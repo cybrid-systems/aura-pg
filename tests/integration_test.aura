@@ -279,6 +279,25 @@
 (check "pool active drops to zero" (= (cdr (assq 'active pp-m1)) 0))
 (pg-pool-close pp)
 
+;; #32: registered hot SQLs are pre-Parsed on warm/idle connections and on
+;; connections opened later.
+(define prep-sql "SELECT $1::int4 AS n")
+(define pp2 (pg-pool-open 1 connect '((prewarm . #t) (health-check . #f)
+                                      (prepared . ("SELECT $1::int4 AS n")))))
+(check "pool prewarm prepared" (= (pg-pool-prepare! pp2 (list prep-sql)) 1))
+(check "pool prepared query works"
+       (= (car (car (pg-rows (pg-with-connection pp2
+                                  (lambda (cn) (pg-execute-cached cn prep-sql (list 7)))))))
+          7))
+(pg-pool-close pp2)
+(define pp3 (pg-pool-open 1 connect '((prewarm . #f) (health-check . #f))))
+(check "pool prepare with no idle conn" (= (pg-pool-prepare! pp3 (list prep-sql)) 0))
+(check "pool prepared query on new conn"
+       (= (car (car (pg-rows (pg-with-connection pp3
+                                  (lambda (cn) (pg-execute-cached cn prep-sql (list 9)))))))
+          9))
+(pg-pool-close pp3)
+
 ;; #31: multi-statement extended pipeline batch in one round trip
 (pg-query c "DROP TABLE IF EXISTS aura_pg_batch; CREATE TABLE aura_pg_batch (id int primary key, name text)")
 (define bm0 (cdr (assq 'roundtrips (pg-stats c))))

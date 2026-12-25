@@ -72,3 +72,8 @@ pg: pool is closed
 (("SELECT 1" ((42))))
 (startup 80)
 ((roundtrips . 1) (pings . 0) (ready . 2) (errors . 0))
+2
+((3))
+0
+(0 80 66)
+((roundtrips . 2) (pings . 0) (ready . 3) (errors . 0))
