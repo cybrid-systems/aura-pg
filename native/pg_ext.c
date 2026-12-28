@@ -1762,7 +1762,7 @@ static aura_v collect_reply_from_buf(pg_conn_buf* b, aura_v null_sym) {
     size_t cols_cap = 32, ncols = 0;
 
     typed_batch tb;
-    size_t row_cap = 0, nrows = 0;
+    size_t cells_cap = 0, nrows = 0;
 
     aura_v results_stack[16];
     aura_v* results = results_stack;
@@ -1861,15 +1861,18 @@ static aura_v collect_reply_from_buf(pg_conn_buf* b, aura_v null_sym) {
                 continue;
             }
             if (ncols > 0) {
-                if (nrows >= row_cap) {
-                    size_t ncap = row_cap ? row_cap * 2 : 16;
-                    aura_cell* grown = realloc(tb.cells, ncap * ncols * sizeof *grown);
+                size_t need = (nrows + 1) * ncols;
+                if (need > cells_cap) {
+                    size_t ncap = cells_cap ? cells_cap * 2 : 16 * ncols;
+                    while (ncap < need)
+                        ncap *= 2;
+                    aura_cell* grown = realloc(tb.cells, ncap * sizeof *grown);
                     if (!grown) {
                         decode_err = "pg: out of memory";
                         continue;
                     }
                     tb.cells = grown;
-                    row_cap = ncap;
+                    cells_cap = ncap;
                 }
                 row = tb.cells + nrows * ncols;
                 dc.err = 0;
